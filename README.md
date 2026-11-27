@@ -111,24 +111,6 @@ Jobs that can save a checkpoint do so and resume later, restartable jobs start o
 later, and other jobs are paused in place (they keep their GPU memory). Only you can
 free or resume; agents can't.
 
-## Claude Code plugin
-
-![An agent runs python train_lora.py; the gpushift hook blocks it and the agent submits it to the queue instead](https://raw.githubusercontent.com/EdwardGlockner/gpushift/main/docs/img/gpushift-hook.gif)
-
-- **A skill** that teaches agents to queue GPU work and pick sensible options.
-- **A hook** that blocks direct GPU launches (`python train.py`, `torchrun`,
-  `accelerate launch`, ...) and shows the agent how to queue them instead. Add
-  `# no-queue` to a command to let it through.
-- **Wake-ups**: agents run `gpushift wait` in the background, so a session hears
-  when its jobs end, even if it was idle. After `/clear`, the new conversation
-  takes over the jobs of the one before and hears about them too.
-- **Commands**: `/gpushift:queue`, `/gpushift:priority`, `/gpushift:cancel`,
-  `/gpushift:free` and `/gpushift:resume`.
-
-Not using the plugin? Add this to your `CLAUDE.md`:
-
-> Never launch GPU jobs directly; submit them with `gpushift submit` (`gpushift submit --help`, `gpushift status`).
-
 ## Making jobs resumable
 
 So that freeing the GPUs doesn't cost progress, let your training loop check whether
@@ -152,6 +134,71 @@ It has no dependencies and works in any environment. Examples for
 [PyTorch](examples/pytorch_resumable.py), [HF Trainer](examples/hf_trainer_resumable.py)
 and [Lightning](examples/lightning_resumable.py).
 
+## Claude Code plugin
+
+![An agent runs python train_lora.py; the gpushift hook blocks it and the agent submits it to the queue instead](https://raw.githubusercontent.com/EdwardGlockner/gpushift/main/docs/img/gpushift-hook.gif)
+
+- **A skill** that teaches agents to queue GPU work and pick sensible options.
+- **A hook** that blocks direct GPU launches (`python train.py`, `torchrun`,
+  `accelerate launch`, ...) and shows the agent how to queue them instead. Add
+  `# no-queue` to a command to let it through.
+- **Wake-ups**: agents run `gpushift wait` in the background, so a session hears
+  when its jobs end, even if it was idle. After `/clear`, the new conversation
+  takes over the jobs of the one before and hears about them too.
+- **Commands**: `/gpushift:queue`, `/gpushift:priority`, `/gpushift:cancel`,
+  `/gpushift:free` and `/gpushift:resume`.
+
+Not using the plugin? Add this to your `CLAUDE.md`:
+
+> Never launch GPU jobs directly; submit them with `gpushift submit` (`gpushift submit --help`, `gpushift status`).
+
+## Workflows
+
+**Several agents on one machine.** Nothing to do beyond the Quickstart: each Claude
+Code session submits its own jobs and is woken when they end. To see who is waiting
+for what, and to let sessions take turns:
+
+```bash
+gpushift status                 # or: gpushift ui
+gpushift config --edit          # fair_share = true
+```
+
+**Train, then evaluate.** `--after` holds the eval until training has succeeded, and
+cancels it if training fails:
+
+```text
+$ gpushift submit --one --eta 3h --tag lora -- python train.py --out runs/lora
+job 21 queued ...
+$ gpushift submit --light --after 21 --tag lora-eval -- python eval.py runs/lora
+```
+
+**A sweep that never gets in your way.** Queue the runs as `--restartable` (or make
+them resumable, above): `gpushift free` clears them off the GPUs when you need the
+machine, and `gpushift resume` puts them back.
+
+```bash
+for lr in 1e-4 3e-4 1e-3; do
+  gpushift submit --one --restartable --tag "sweep-lr$lr" -- python train.py --lr $lr
+done
+```
+
+**Small jobs side by side.** Jobs that say how much GPU memory they need share a GPU
+when they fit; gpushift learns the need from earlier runs of the same command.
+
+```bash
+gpushift submit --light --vram 2G -- python embed.py shard-0
+gpushift submit --light --vram 2G -- python embed.py shard-1
+```
+
+**A timing you can trust.** `--exclusive` runs a benchmark with nothing else on the
+machine. `--gpu` pins a job to one card, so runs are comparable while the other
+card stays in use:
+
+```bash
+gpushift submit --exclusive -- python bench.py
+gpushift submit --one --gpu 0 -- python bench.py
+```
+
 ## Commands
 
 | Command | |
@@ -172,6 +219,15 @@ and [Lightning](examples/lightning_resumable.py).
 Nothing needs configuring. To change something, run `gpushift config --edit`: the
 file explains every setting, such as which GPUs to use, the dashboard port, and whether Claude sessions take turns instead of first come,
 first served.
+
+## Is gpushift the right tool?
+
+| Use | When |
+|---|---|
+| **gpushift** | One workstation that you and your coding agents share. It must step aside when you need it, run on Windows, macOS or Linux, and need no setup. |
+| task-spooler | A plain command queue on one Unix machine is enough: nobody uses the desktop, and no agent needs to be kept from launching jobs directly. |
+| Slurm | Many people share many machines, with accounts, partitions and admins to run the cluster. |
+| Ray | The program itself has to spread over several machines (distributed training, tuning, serving). |
 
 ## How it works
 

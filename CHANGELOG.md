@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- README: workflows to copy, and when to use task-spooler, Slurm or Ray instead.
+
 ## 0.1.18 (2026-11-27)
 
 - Dashboard: memory has its own card between CPU and storage, instead of
