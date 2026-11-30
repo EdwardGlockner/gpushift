@@ -13,7 +13,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, autostart, config, control, daemon, db, gpus, notify, paths, scheduler
+from . import __version__, autostart, config, control, daemon, db, gpus, nodes, notify, paths, scheduler
 from ._proc import NO_WINDOW
 from .scheduler import PRESETS, RAM_UNKNOWN_MB, PresetError, preset_requirements
 
@@ -200,7 +200,59 @@ def job_public(con, j: dict) -> dict:
         "stall": stall_public(con, j),  # why it looks stuck, or None
         "log": str(paths.log_file(j["id"])),
         "note": j["note"],
+        "node": j.get("node"),  # --node: the machine it may run on ("any", a name); None = this one
+        "on_node": j.get("on_node"),  # the machine it was handed to, if any
     }
+
+
+def node_public(n: dict, now: float | None = None) -> dict:
+    """A machine that joined this one, as `gpushift nodes --json` and the dashboard show it."""
+    now = time.time() if now is None else now
+    info = n["info"]
+    cap = info.get("capacity") or {}
+    return {
+        "name": n["name"],
+        "online": now - n["seen_at"] < nodes.OFFLINE_AFTER,
+        "seen_at": iso(n["seen_at"]),
+        "seen_ago_s": round(now - n["seen_at"], 1),
+        "mode": cap.get("mode"),  # "normal", or "free"/"soft" while its owner has freed it
+        "os": info.get("os"),
+        "version": info.get("version"),
+        "gpus": info.get("gpus") or [],
+        "idle_gpus": cap.get("idle_gpus"),
+        "slots": info.get("slots"),
+    }
+
+
+def node_state(n: dict) -> str:
+    if not n["online"]:
+        return f"offline (last seen {fmt_dur(n['seen_ago_s'])} ago)"
+    if n["mode"] not in (None, "normal"):
+        return "paused (freed by its owner)"
+    return "online"
+
+
+def resolve_node(con, cfg, asked: str | None) -> str | None:
+    """--node (or the configured default) -> None for this machine, "any", or a known machine's name."""
+    node = (asked or cfg.default_node).strip()
+    if node.lower() == nodes.LOCAL:
+        return None
+    if asked and os.environ.get("CLAUDE_CODE_SESSION_ID") and not cfg.agents_may_use_nodes:
+        raise CLIError(
+            "--node is the user's to choose: jobs run on this machine unless the user sends them elsewhere "
+            "(or sets [nodes] agents = true in the config). Submit without --node."
+        )
+    known = [n["name"] for n in db.nodes(con)]
+    if node.lower() == nodes.ANY:
+        if not known:
+            raise CLIError(
+                "--node any: no machine has joined this one yet (`gpushift serve`, then `gpushift join` there)"
+            )
+        return nodes.ANY
+    if node not in known:
+        have = ", ".join(known) if known else "none yet; run `gpushift serve`, then `gpushift join` on that machine"
+        raise CLIError(f"--node {node}: no such machine (joined: {have})")
+    return node
 
 
 # ---------------------------------------------------------------- context
@@ -317,19 +369,30 @@ def cmd_submit(a) -> int:
     if not cmd:
         raise CLIError("nothing to run. Usage: gpushift submit --one -- python train.py")
     cfg = load_cfg()
-    preset = a.preset or ("one" if cfg.gpus else "cpu")
+    con = db.connect()
+    node = resolve_node(con, cfg, a.node)
+    there = node not in (None, nodes.ANY)  # it runs on one named machine, never here
+    if node and a.gpu:
+        raise CLIError("--gpu names a GPU of this machine; it cannot be combined with --node")
+    n_gpus, total_slots = len(cfg.gpus), cfg.slots
+    if there:  # what that machine has decides what fits
+        info = next(n["info"] for n in db.nodes(con) if n["name"] == node)
+        n_gpus, total_slots = len(info.get("gpus") or []), info.get("slots") or 1
+    preset = a.preset or ("one" if n_gpus else "cpu")
     try:
-        req = preset_requirements(preset, len(cfg.gpus), cfg.slots, gpus=a.gpus, slots=a.slots)
+        req = preset_requirements(preset, n_gpus, total_slots, gpus=a.gpus, slots=a.slots)
     except PresetError as e:
-        raise CLIError(str(e)) from e
-    if preset == "light" and cfg.shared_gpu is None:
+        if node == nodes.ANY:
+            raise CLIError(f"{e}. --node any needs a job this machine could run too; name the machine instead") from e
+        raise CLIError(f"{node}: {e}" if there else str(e)) from e
+    if preset == "light" and not there and cfg.shared_gpu is None:
         raise CLIError("--light needs a shared GPU, but none is configured")
     only = parse_gpu_pin(a.gpu, cfg, preset, req["n_gpus"]) if a.gpu else None
 
     cwd = os.getcwd()
     check_program_name(cmd)
     shell = len(cmd) == 1 and bool(re.search(r"[\s&|<>;]", cmd[0]))
-    if not shell:
+    if not shell and not there:  # on another machine the program may be somewhere else
         check_runnable(cmd, cwd)
     command = cmd[0] if len(cmd) == 1 else (subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd))
     if shell and not windows_style(cmd[0]) and (bash := git_bash()):
@@ -337,7 +400,6 @@ def cmd_submit(a) -> int:
         # 2>&1); cmd.exe would misread it, so run it in that bash.
         cmd, shell = [bash, "-c", cmd[0]], False
     project = project_name(cwd)
-    con = db.connect()
     after = parse_after(con, a.after)
     with db.tx(con):
         pos = db.front_position(con) if a.priority else db.back_position(con)
@@ -366,10 +428,13 @@ def cmd_submit(a) -> int:
             ram_mb=parse_size(a.ram) if a.ram else None,
             after_ids=after or None,
             only_gpus=only,
+            node=node,
         )
     paths.job_dir(jid).mkdir(parents=True, exist_ok=True)
     if not a.no_start:
         ensure_daemon(quiet=a.json)
+    if there:
+        return _submitted_elsewhere(con, a, jid, preset, node)
 
     spans: dict = {}
     queue, starts = control.queue_and_starts(con, cfg, spans_out=spans)
@@ -385,6 +450,7 @@ def cmd_submit(a) -> int:
                 "est_start": iso(est),
                 "est_start_range": [iso(t) for t in spans[jid]] if jid in spans else None,
                 "mode": mode,
+                "node": node,
                 "log": str(paths.log_file(jid)),
             }
         )
@@ -406,8 +472,29 @@ def cmd_submit(a) -> int:
         print(f"position {position} of {len(queue)}; starts after job {', '.join(map(str, waits))} has finished")
     else:
         print(f"position {position} of {len(queue)}, estimated start: {fmt_start(est, mode, spans.get(jid))}")
+    if node == nodes.ANY:
+        print("it may also run on another machine (--node any), whichever is free first")
     if mode != "normal":
         print("note: the queue is paused (free mode); it will start after `gpushift resume`")
+    print(f"logs: gpushift logs {jid} -f")
+    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+        print("to be woken when it ends, run `gpushift wait` as a background command (one is enough for all your jobs)")
+    return 0
+
+
+def _submitted_elsewhere(con, a, jid: int, preset: str, node: str) -> int:
+    """What `submit --node <machine>` prints."""
+    n = node_public(next(n for n in db.nodes(con) if n["name"] == node))
+    if a.json:
+        _print_json({"id": jid, "preset": preset, "node": node, "node_online": n["online"], "log": str(paths.log_file(jid))})  # fmt: skip
+        return 0
+    print(f"job {jid} queued for {node} ({preset}) tag={db.get_job(con, jid)['tag']}")
+    if node_state(n) == "online":
+        print(
+            f"it starts when {node} has room for it, in the same folder there; this machine's environment is not sent"
+        )
+    else:
+        print(f"note: {node} is {node_state(n)}; the job waits until it takes jobs again")
     print(f"logs: gpushift logs {jid} -f")
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         print("to be woken when it ends, run `gpushift wait` as a background command (one is enough for all your jobs)")
@@ -566,6 +653,9 @@ def status_data(con, cfg) -> dict:
         "ram": ram_status(con, cfg, running),
         "gpus": gpu_rows,
         "running": [job_public(con, j) for j in running],
+        # machines that joined this one, and unfinished jobs that are on one of them or wait for one
+        "nodes": [node_public(n) for n in db.nodes(con)],
+        "elsewhere": [job_public(con, j) for j in db.elsewhere(con)],
         "queue": q,
         "recent": [job_public(con, j) for j in db.recent(con, 5)],
         "cpu": control.cpu_reading(con),
@@ -662,6 +752,8 @@ def cmd_status(a) -> int:
             print(f"  {line}")
     else:
         print("Queue empty")
+    for line in elsewhere_lines(s):
+        print(line)
     if s["recent"] and not a.short:
         print()
         print("Recent")
@@ -674,6 +766,33 @@ def cmd_status(a) -> int:
                 f"ended {fmt_dur(time.time() - ended) if ended else '?'} ago  {trunc(j['command'], 36)}"
             )
     return 0
+
+
+def elsewhere_lines(s: dict) -> list[str]:
+    """The part of `gpushift status` about other machines; nothing without them."""
+    if not s["nodes"] and not s["elsewhere"]:
+        return []
+    out = ["", "Other machines"]
+    for n in s["nodes"]:
+        names = ", ".join(short_gpu_name(g["name"]) for g in n["gpus"]) or "no GPU"
+        idle = f", {n['idle_gpus']} idle" if n["online"] and n["gpus"] and n["idle_gpus"] is not None else ""
+        out.append(f"  {n['name']:<14} {node_state(n)}  ({names}{idle})")
+        for j in s["elsewhere"]:
+            if j["on_node"] == n["name"]:
+                st = "waiting there" if j["state"] == "queued" else j["state"]
+                if j["state"] != "queued" and not n["online"]:
+                    st += "?"  # as last reported
+                out.append(
+                    f"    job {j['id']:<4} {st:<13} {j['preset']:<9} {trunc(j['tag'] or '', 14):<14} "
+                    f"{fmt_dur(j['runtime_s']):>6}  {trunc(j['command'], 40)}"
+                )
+    for j in s["elsewhere"]:
+        if not j["on_node"]:
+            out.append(
+                f"  job {j['id']:<4} waits for {j['node']:<12} {j['preset']:<9} {trunc(j['tag'] or '', 14):<14} "
+                f"{trunc(j['command'], 40)}"
+            )
+    return out
 
 
 def cmd_show(a) -> int:
@@ -752,6 +871,7 @@ def cmd_retry(a) -> int:
             "vram_mb",
             "ram_mb",
             "only_gpus",
+            "node",
         )
         jid = db.insert_job(
             con,
@@ -1160,6 +1280,148 @@ def cmd_autostart(a) -> int:
     return 0
 
 
+def cmd_serve(a) -> int:
+    con = db.connect()
+    if a.off:
+        db.set_kv(con, "serve", None)
+        print("no longer listening for other machines (machines that joined keep the jobs they have)")
+        return 0
+    if a.listen:
+        try:
+            host, port = nodes.parse_listen(a.listen)
+        except ValueError:
+            raise CLIError(
+                f"--listen {a.listen}: give an address of this machine, e.g. 100.64.0.5 or 100.64.0.5:{nodes.PORT}"
+            ) from None
+        if host in ("0.0.0.0", "::", "*"):
+            raise CLIError(
+                "listen on one address of this machine (its Tailscale, WireGuard or LAN address), not on all of them"
+            )
+        nodes.token(con)
+        db.set_kv(con, "serve_state", None)
+        db.set_kv(con, "serve", {"listen": f"[{host}]:{port}" if ":" in host else f"{host}:{port}"})
+    serve = db.get_kv(con, "serve")
+    if not serve:
+        print("not listening for other machines. To let them take jobs from this one:")
+        print("  gpushift serve --listen <an address of this machine on a network you trust>")
+        return 0
+    listen = serve["listen"]
+    if not ensure_daemon():
+        raise CLIError(f"the daemon did not start; see {paths.daemon_log()}")
+    state = None
+    for _ in range(50):  # the daemon opens the port within a tick
+        state = db.get_kv(con, "serve_state")
+        if state and state.get("listen") == listen:
+            break
+        time.sleep(0.1)
+    if not state or state.get("listen") != listen or not state["ok"]:
+        raise CLIError(f"cannot listen on {listen}: {(state or {}).get('error') or 'the daemon did not answer'}")
+    print(f"listening for other machines on {listen}")
+    print("On each machine that should run jobs for this one:")
+    print(f"  gpushift join http://{listen} --token {nodes.token(con)}")
+    print("Then send it jobs with `gpushift submit --node <its name> ...`; `gpushift nodes` shows who joined.")
+    print("Messages are signed with the token but not encrypted: use a network you trust.")
+    return 0
+
+
+def cmd_token(a) -> int:
+    con = db.connect()
+    if a.new:
+        print(nodes.token(con, new=True))
+        print("Machines that joined with the old token are locked out until they join again.", file=sys.stderr)
+    else:
+        print(nodes.token(con))
+    return 0
+
+
+def cmd_join(a) -> int:
+    con = db.connect()
+    join = db.get_kv(con, "join")
+    if a.leave:
+        if not join:
+            print("this machine has not joined another")
+            return 0
+        left = con.execute(
+            "SELECT COUNT(*) FROM jobs WHERE origin=? AND state NOT IN ('done','failed','cancelled')", (join["url"],)
+        ).fetchone()[0]
+        db.set_kv(con, "join", None)
+        db.set_kv(con, "join_state", None)
+        print(f"left {join['url']}; this machine takes no more jobs from it")
+        if left:
+            print(
+                f"{left} of its jobs are still here and keep running; it won't hear how they end. `gpushift status` shows them."
+            )
+        return 0
+    if not a.url:
+        if not join:
+            print("this machine has not joined another. To run jobs for one: gpushift join <address> --token <token>")
+            return 0
+        st = db.get_kv(con, "join_state") or {}
+        how = "connected" if st.get("ok") else f"NOT connected ({st.get('error') or 'no report sent yet'})"
+        print(f"this machine ({join['name']}) runs jobs for {join['url']}: {how}")
+        return 0
+    if not a.token:
+        raise CLIError("--token is needed: `gpushift serve` on the other machine prints the whole command")
+    url, name = nodes.normalize_url(a.url), (a.name or nodes.host_name()).strip()
+    if not name or name.lower() in (nodes.LOCAL, nodes.ANY) or not re.fullmatch(r"[\w.-]+", name):
+        raise CLIError(f"--name {name!r}: use letters, digits, '-', '_' and '.' (not 'local' or 'any')")
+    try:
+        other = nodes.post(url, a.token, name, {"hello": True}, timeout=10)
+    except nodes.SyncError as e:
+        raise CLIError(str(e)) from e
+    db.set_kv(con, "join_state", None)
+    db.set_kv(con, "join", {"url": url, "token": a.token, "name": name})
+    ok = ensure_daemon()
+    print(f"joined {other.get('name') or url} as {name!r}: this machine now runs jobs it is sent from there")
+    print("Jobs run in the same folder as on that machine, with this machine's environment.")
+    print("`gpushift free` here pauses them like any other job; `gpushift join --leave` stops taking them.")
+    if not ok:
+        print(f"warning: the daemon did not start (see {paths.daemon_log()}); nothing runs until it does")
+    return 0
+
+
+def cmd_nodes(a) -> int:
+    con = db.connect()
+    if a.forget:
+        with db.tx(con):
+            gone = con.execute("DELETE FROM nodes WHERE name=?", (a.forget,)).rowcount
+            jobs = db.on_node(con, a.forget) if gone else []
+            for j in jobs:
+                db.update(con, j["id"], state="failed", ended_at=time.time(), note=f"{a.forget} was removed (`gpushift nodes --forget`); `gpushift retry {j['id']}` runs it again")  # fmt: skip
+        if not gone:
+            raise CLIError(f"no machine named {a.forget!r} has joined")
+        print(f"forgot {a.forget}" + (f"; {len(jobs)} job(s) it had are marked failed" if jobs else ""))
+        print("It can join again while it has the token; `gpushift token --new` changes the token.")
+        return 0
+    rows = [node_public(n) for n in db.nodes(con)]
+    jobs = [job_public(con, j) for j in db.elsewhere(con)]
+    join, st = db.get_kv(con, "join"), db.get_kv(con, "join_state") or {}
+    serve = db.get_kv(con, "serve")
+    if a.json:
+        _print_json(
+            {
+                "listen": serve["listen"] if serve else None,
+                "nodes": rows,
+                "jobs": jobs,
+                "joined": {"url": join["url"], "name": join["name"], "connected": bool(st.get("ok")), "error": st.get("error")}
+                if join
+                else None,
+            }
+        )  # fmt: skip
+        return 0
+    if join:
+        how = "connected" if st.get("ok") else f"NOT connected ({st.get('error') or 'no report sent yet'})"
+        print(f"This machine ({join['name']}) runs jobs for {join['url']}: {how}")
+    if serve:
+        print(f"Listening for other machines on {serve['listen']}")
+    lines = elsewhere_lines({"nodes": rows, "elsewhere": jobs})
+    if lines:
+        print("\n".join(lines[1:] if not (join or serve) else lines))
+    elif not join:
+        print("No other machines yet. `gpushift serve --listen <address>` lets them join this one.")
+    return 0
+
+
 def cmd_ui(a) -> int:
     cfg = load_cfg()
     if not cfg.ui_port:
@@ -1233,6 +1495,13 @@ def build_parser() -> argparse.ArgumentParser:
         "(if one fails or is cancelled, this job is cancelled)",
     )
     s.add_argument("--no-start", action="store_true", help="do not auto-start the daemon")
+    s.add_argument(
+        "--node",
+        metavar="MACHINE",
+        help="run on another machine that joined this one (`gpushift nodes` lists them), or `any`: here or on one "
+        "of them, whichever is free first. The job runs in the same folder there, with that machine's "
+        "environment. Default: local (user only)",
+    )
     s.add_argument("--json", action="store_true")
     s.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run (after --)")
     s.set_defaults(func=cmd_submit)
@@ -1314,6 +1583,37 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("ui", aliases=["dashboard"], help="open the web dashboard in your browser")
     s.add_argument("--no-open", action="store_true", help="only print the address")
     s.set_defaults(func=cmd_ui)
+
+    s = sub.add_parser(
+        "serve",
+        help="let other machines take jobs from this one (user only)",
+        description="Let other machines run jobs for this one. Prints the `gpushift join` command for them. "
+        "Messages are signed with a token but not encrypted, so listen on a network you trust "
+        "(Tailscale, WireGuard, your LAN, an SSH tunnel).",
+    )
+    s.add_argument("--listen", metavar="ADDR[:PORT]", help=f"address of this machine to listen on (port {nodes.PORT})")
+    s.add_argument("--off", action="store_true", help="stop listening")
+    s.set_defaults(func=cmd_serve)
+    s = sub.add_parser("token", help="print the token other machines join with (user only)")
+    s.add_argument("--new", action="store_true", help="replace it: machines that joined must join again")
+    s.set_defaults(func=cmd_token)
+    s = sub.add_parser(
+        "join",
+        help="run jobs for another machine (user only)",
+        description="Run jobs for the machine at URL (which runs `gpushift serve`). They join this machine's own "
+        "queue, behind its own jobs, and `gpushift free` pauses them like any other job.",
+    )
+    s.add_argument("url", nargs="?", help="address `gpushift serve` printed on the other machine")
+    s.add_argument("--token", help="the token `gpushift serve` printed")
+    s.add_argument("--name", help="what the other machine calls this one (default: its host name)")
+    s.add_argument("--leave", action="store_true", help="stop taking jobs from it")
+    s.set_defaults(func=cmd_join)
+    s = sub.add_parser("nodes", help="show the machines that run jobs for this one, and their jobs")
+    s.add_argument("--json", action="store_true")
+    s.add_argument(
+        "--forget", metavar="NAME", help="remove a machine that is gone for good; its jobs are marked failed"
+    )
+    s.set_defaults(func=cmd_nodes)
 
     s = sub.add_parser("daemon", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_daemon)

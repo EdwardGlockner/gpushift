@@ -199,6 +199,49 @@ gpushift submit --exclusive -- python bench.py
 gpushift submit --one --gpu 0 -- python bench.py
 ```
 
+## More than one machine
+
+A second machine can run jobs for the one you work on, e.g. a desktop with a big GPU
+for your laptop. Both need gpushift installed (`gpushift init`).
+
+On the machine you submit from, with an address other machines reach it at:
+
+```text
+$ gpushift serve --listen 100.64.0.5
+listening for other machines on 100.64.0.5:8238
+On each machine that should run jobs for this one:
+  gpushift join http://100.64.0.5:8238 --token Jq3...
+```
+
+Run that `gpushift join` command on the other machine. Then:
+
+```bash
+gpushift nodes                                        # who joined, and what runs there
+gpushift submit --node desktop --one -- uv run train.py
+gpushift submit --node any --one -- uv run train.py   # here or there, whichever is free first
+```
+
+`gpushift status`, `logs`, `wait` and `cancel` work as for any other job: the output
+comes back as the job runs. What to know:
+
+- **Same folder, its own environment.** The job runs in the folder you submitted it
+  from, which must exist on the other machine too (a shared drive, or the same
+  checkout at the same path). Your shell's environment is not sent, so start the
+  job with something that finds its own, such as `uv run`.
+- **The other machine stays its owner's.** Your jobs wait behind its own, and
+  `gpushift free` there pauses them like any other job; nothing new is sent to it
+  until `gpushift resume`.
+- **Nothing runs twice.** A job stays with the machine that took it. If either
+  machine sleeps or drops off the network, the job carries on and reports when they
+  see each other again. `gpushift nodes --forget <name>` gives up on a machine
+  that is gone for good.
+- **Use a network you trust.** A joined machine runs the commands it is sent. Messages
+  are signed with the token, so nobody without it can send or change them, but
+  they are not encrypted: use Tailscale, WireGuard, an SSH tunnel or your own LAN.
+  `gpushift token --new` locks out machines that joined with the old token.
+- Jobs go elsewhere only when you say so with `--node` (or `[nodes] default` in the
+  config). Agents cannot use `--node` unless you allow it there.
+
 ## Commands
 
 | Command | |
@@ -210,6 +253,7 @@ gpushift submit --one --gpu 0 -- python bench.py
 | `gpushift cancel <id>` / `gpushift retry <id>` | Cancel a job / run it again |
 | `gpushift priority <id>` | Move a job to the front |
 | `gpushift free` / `gpushift resume` | Free the GPUs / carry on |
+| `gpushift serve` / `gpushift join` / `gpushift nodes` | Let other machines run jobs / run jobs for another / see them |
 | `gpushift config --edit` | Change settings |
 
 `gpushift --help` lists the rest.

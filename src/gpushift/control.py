@@ -178,6 +178,10 @@ def cancel(con, job_id: int) -> str:
             return f"job {job_id} not found"
         if j["state"] in db.FINAL:
             return f"job {job_id} already {j['state']}"
+        if j.get("on_node"):
+            # It is another machine's to stop: that machine hears it at its next report.
+            db.update(con, job_id, cancel_requested=1)
+            return f"job {job_id}: cancel sent to {j['on_node']}"
         if j["state"] == "queued":
             db.update(
                 con,
@@ -657,7 +661,7 @@ def cancel_orphans(con) -> list[tuple[int, int, str]]:
     they would wait forever. Returns (job, the job it waited for, its state)."""
     out = []
     with db.tx(con):
-        for j in db.queued(con):
+        for j in db.unassigned(con):
             for dep in j.get("after_ids") or []:
                 d = con.execute("SELECT state FROM jobs WHERE id=?", (dep,)).fetchone()
                 if d is None or d["state"] in ("failed", "cancelled"):
