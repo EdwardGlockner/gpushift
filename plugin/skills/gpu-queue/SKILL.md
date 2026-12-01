@@ -65,7 +65,12 @@ jobs (OOM, slowdowns, corrupt results), so don't do it.
     command, so don't guess wildly: an underestimate can make a job run out of memory.
     Likewise **`--ram 12G`** for a job that needs a lot of RAM: a job only starts
     when its RAM fits beside the running jobs (unknown jobs count as 2 GB until
-    gpushift has seen one run of them).
+    gpushift has seen one run of them). A `--ram` above what the machine has for
+    jobs is rejected at submit. If RAM keeps your job from starting, or it uses
+    more than it was booked for while the machine runs low, you are told (as
+    when a job ends); when RAM is about to run out, a resumable or
+    `--restartable` job that uses more than booked is stopped and requeued,
+    which is one more reason to make long jobs resumable.
 13. **Pin with `--gpu` only when the card matters**, e.g. timings or throughput you
     will compare with an earlier run on that GPU: `--gpu 0` or `--gpu 1070` (part of
     the name). A pinned job waits for its GPU even when another one is idle, so
@@ -128,8 +133,9 @@ gpushift retry <id>        # requeue a copy of a failed job
 `running[]`, `queue[]` (with `position`, `est_start`, `est_start_range`) and
 `recent[]`. Each job has `id, state, preset, gpus, tag, project, session, command,
 cwd, runtime_s, exit_code, eta_s, expected_duration_s, expected_duration_range_s,
-resumable, evictions, only_gpus, stall, log, note`. `only_gpus` lists the GPUs a
-`--gpu` job may use (`[]`: any); `stall` says why a running job looks stuck (else null). `expected_duration_s` is your `--eta` corrected by
+resumable, evictions, only_gpus, stall, ram_note, log, note`. `only_gpus` lists the GPUs a
+`--gpu` job may use (`[]`: any); `stall` says why a running job looks stuck (else null);
+`ram_note` is the last warning about its RAM (else null). `expected_duration_s` is your `--eta` corrected by
 how long earlier jobs ran compared with theirs; give your honest estimate anyway.
 Your own jobs have `session` equal to your `CLAUDE_CODE_SESSION_ID`.
 

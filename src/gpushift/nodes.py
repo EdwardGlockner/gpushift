@@ -38,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, config, control, db, paths
-from .scheduler import PresetError, preset_requirements
+from .scheduler import RAM_UNKNOWN_MB, PresetError, preset_requirements
 
 log = logging.getLogger("gpushift.daemon")
 
@@ -68,7 +68,10 @@ def host_name() -> str:
 
 
 def new_token() -> str:
-    return secrets.token_urlsafe(24)
+    while True:
+        t = secrets.token_urlsafe(24)
+        if not t.startswith("-"):  # `join --token -abc` would read it as an option
+            return t
 
 
 def token(con, new: bool = False) -> str:
@@ -115,6 +118,9 @@ def normalize_url(url: str) -> str:
 def _fits(j: dict, cap: dict) -> bool:
     """Whether the reporting machine could start the job right now."""
     if j.get("vram_mb") and cap.get("vram_mb") and j["vram_mb"] > cap["vram_mb"]:
+        return False
+    # RAM its jobs may still book (a machine with an older gpushift doesn't say).
+    if cap.get("ram_free_mb") is not None and (j.get("ram_mb") or RAM_UNKNOWN_MB) > cap["ram_free_mb"]:
         return False
     if j["preset"] in ("two", "exclusive"):  # all of that machine's GPUs: it must be empty
         return cap["active"] == 0 and cap["idle_gpus"] == cap["gpus"] and (cap["gpus"] > 0 or j["preset"] != "two")
@@ -197,7 +203,13 @@ def handle_sync(con, name: str, r: dict, now: float | None = None) -> dict:
         if cap and not resent and not waits and cap["mode"] == "normal" and cap["queued"] == 0:
             ready = db.unassigned(con, name)
             blocked = control.waiting_for(con, ready)
+            most = (r.get("info") or {}).get("ram_max_mb")  # the most RAM a job can book there
             for j in ready:
+                if j["node"] == name and most is not None and (j.get("ram_mb") or 0) > most:
+                    # Submitted for that machine alone, which can never start it (its config changed since).
+                    why = f"{name}: it needs {j['ram_mb'] / 1024:.1f} GB RAM (--ram), more than the {most / 1024:.1f} GB that machine has for jobs"
+                    db.update(con, j["id"], where_state="queued", state="failed", ended_at=now, note=why)
+                    continue
                 if j["id"] in blocked or not _fits(j, cap):
                     continue
                 db.update(con, j["id"], where_state="queued", on_node=name, note=None)
@@ -343,7 +355,13 @@ def describe(cfg, con) -> dict:
         g = live.get(i)
         if g is not None:
             gpus.append({"index": i, "name": g.name, "mem_total_mb": g.mem_total, "mem_used_mb": g.mem_used, "util_pct": g.util})  # fmt: skip
-    return {"version": __version__, "os": platform.system(), "gpus": gpus, "slots": cfg.slots}
+    return {
+        "version": __version__,
+        "os": platform.system(),
+        "gpus": gpus,
+        "slots": cfg.slots,
+        "ram_max_mb": control.ram_ceiling(cfg),  # the most RAM a job can book here; None = not checked
+    }
 
 
 def capacity(cfg, con) -> dict:
@@ -355,7 +373,12 @@ def capacity(cfg, con) -> dict:
     light_only = {g for j in active if j["shared"] for g in (j["gpus"] or [])}
     slots_free = cfg.slots - sum(j["slots"] for j in active)
     shared = cfg.shared_gpu
+    budget = control.daemon_ram(con) if cfg.ram_aware else None
+    ram_free = (
+        None if budget is None else max(0, budget - control.ram_booked_total(con, active, db.get_kv(con, "ram_max")))
+    )
     return {
+        "ram_free_mb": ram_free,  # RAM its jobs may still book; None = not checked
         "mode": db.get_mode(con),
         "queued": len(db.queued(con)),
         "active": len(active),

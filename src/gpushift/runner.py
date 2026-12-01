@@ -146,11 +146,16 @@ def run(job_id: int) -> int:
             elif cur["state"] == "evicting":
                 outcome = "evicted"
                 db.update(con, job_id, exit_code=rc)
-                note = (
-                    "evicted by `gpushift free`; will resume from checkpoint"
-                    if control.is_resumable(cur)
-                    else "stopped by `gpushift free`; will run again (restartable)"
-                )
+                again = "will resume from checkpoint" if control.is_resumable(cur) else "will run again (restartable)"
+                if cur.get("evict_why") == "ram":
+                    # Book it at what it really used, so it starts again only when that fits.
+                    need = control.with_margin(cur["peak_ram_mb"] or 0, db.get_kv(con, "ram_max"))
+                    db.update(con, job_id, ram_mb=max(need, cur["ram_mb"] or 0))
+                    note = f"stopped because the machine was running out of RAM; {again}"
+                elif control.is_resumable(cur):
+                    note = f"evicted by `gpushift free`; {again}"
+                else:
+                    note = f"stopped by `gpushift free`; {again}"
                 control.requeue_front(con, job_id, note=note)
             else:
                 outcome = "done" if rc == 0 else "failed"

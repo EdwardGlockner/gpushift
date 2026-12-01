@@ -52,9 +52,19 @@ def vram_need(con, j: dict) -> int | None:
     return int(peak * PACK_MARGIN + PACK_EXTRA_MB)
 
 
-def ram_need(con, j: dict) -> int | None:
+def with_margin(peak_mb: int, cap: int | None = None) -> int:
+    """The RAM to book for a job seen using ``peak_mb``, at most ``cap``."""
+    need = int(peak_mb * PACK_MARGIN + PACK_EXTRA_MB)
+    return min(need, cap) if cap else need
+
+
+def ram_need(con, j: dict, cap: int | None = None) -> int | None:
     """MiB of RAM the job needs at its peak: --ram, or learned from the peaks
-    of earlier successful runs of the same command. None if unknown."""
+    of earlier successful runs of the same command. None if unknown.
+
+    A learned need is at most ``cap`` (what jobs can book here at all, see
+    ram_ceiling): the margin must not turn a job that ran here before into one
+    that can never start."""
     if j.get("ram_mb"):
         return int(j["ram_mb"])
     rows = con.execute(
@@ -64,7 +74,72 @@ def ram_need(con, j: dict) -> int | None:
     ).fetchall()
     if not rows:
         return None
-    return int(max(r["peak_ram_mb"] for r in rows) * PACK_MARGIN + PACK_EXTRA_MB)
+    return with_margin(max(r["peak_ram_mb"] for r in rows), cap)
+
+
+def ram_ceiling(cfg) -> int | None:
+    """MiB of RAM jobs could book if no other program used any: RAM minus the
+    reserve. None when the RAM check is off or RAM can't be read."""
+    if not cfg.ram_aware:
+        return None
+    try:
+        total, _ = _proc.system_memory()
+    except Exception:
+        return None
+    return int(total * (100 - cfg.ram_reserve_perc) / 100)
+
+
+def job_ram(con) -> dict[int, int]:
+    """MiB of RAM each active job used at the daemon's last reading."""
+    return {int(k): v for k, v in (db.get_kv(con, "job_ram") or {}).items()}
+
+
+def ram_booked_total(con, active: list[dict], cap: int | None = None, now: float | None = None) -> int:
+    """MiB of RAM the active jobs have booked together."""
+    used = job_ram(con)
+    total = 0
+    for j in active:
+        b = ram_booked(ram_need(con, j, cap), j, used.get(j["id"]), now)
+        total += RAM_UNKNOWN_MB if b is None else b
+    return total
+
+
+def ram_over(con, active: list[dict], cap: int | None = None) -> list[tuple[dict, int, int]]:
+    """Running jobs that use more RAM than they were booked for when they
+    started: (job, MiB it uses, MiB it was booked for)."""
+    used = job_ram(con)
+    out = []
+    for j in active:
+        mb = used.get(j["id"])
+        if j["state"] != "running" or not mb:
+            continue
+        need = ram_need(con, j, cap)
+        booked = RAM_UNKNOWN_MB if need is None else need
+        if mb > booked:
+            out.append((j, mb, booked))
+    return out
+
+
+def evict_for_ram(con, j: dict, now: float | None = None) -> bool:
+    """Stop a running job because the machine is running out of RAM: a
+    resumable job is asked to checkpoint and exit, a restartable one is
+    stopped. Its runner puts it back at the front of the queue."""
+    with db.tx(con):
+        ok = db.update(
+            con,
+            j["id"],
+            where_state="running",
+            state="evicting",
+            evict_requested_at=time.time() if now is None else now,
+            evict_why="ram",
+        )
+    if not ok:
+        return False
+    if is_resumable(j):
+        request_stop(j)
+    else:
+        _proc.kill_tree(j["pid"], j["pid_ctime"])
+    return True
 
 
 RAM_SETTLE_SECONDS = 1800  # after this long, a running job is booked near the RAM it has used
@@ -163,6 +238,7 @@ def requeue_front(con, job_id: int, *, note: str, resume: bool = True, from_stat
         frozen_at=None,
         paused_s=0.0,
         evict_requested_at=None,
+        evict_why=None,
         note=note,
     )
 
@@ -323,10 +399,12 @@ def enforce_evict_timeout(con, timeout: int) -> list[int]:
         if now - j["evict_requested_at"] < timeout:
             continue
         if mode == "normal":
-            # User resumed meanwhile: let it keep running.
+            # User resumed meanwhile (or it was to make room for RAM): let it keep running.
             clear_stop(j["id"])
             with db.tx(con):
-                db.update(con, j["id"], where_state="evicting", state="running", evict_requested_at=None)
+                db.update(
+                    con, j["id"], where_state="evicting", state="running", evict_requested_at=None, evict_why=None
+                )
             continue
         _proc.suspend_tree(j["pid"], j["pid_ctime"])
         with db.tx(con):
@@ -701,12 +779,12 @@ def plan_inputs(con, now: float | None = None, fair: bool = False, gpus: list[in
     MID or HI end of every estimate."""
     now = time.time() if now is None else now
     active, queued = db.active(con), ordered_queue(con, fair, now)
-    job_ram = {int(k): v for k, v in (db.get_kv(con, "job_ram") or {}).items()}
+    used, cap = job_ram(con), db.get_kv(con, "ram_max")
     for j in active + queued:
         j["vram_need"] = vram_need(con, j)
-        j["ram_need"] = ram_need(con, j)
+        j["ram_need"] = ram_need(con, j, cap)
     for j in active:
-        j["ram_need"] = ram_booked(j["ram_need"], j, job_ram.get(j["id"]), now)
+        j["ram_need"] = ram_booked(j["ram_need"], j, used.get(j["id"]), now)
     running = [(req_of(j), j["gpus"] or []) for j in active]
     speeds = gpu_speeds(con)
     remaining = {j["id"]: time_left(con, j, now, speeds, which=which) for j in active}
@@ -873,7 +951,11 @@ def promise(con, res, now: float) -> None:
 
 
 def machine_from_config(
-    cfg, mem_ok: set[int] | None = None, capacity: dict[int, int] | None = None, ram: int | None = None
+    cfg,
+    mem_ok: set[int] | None = None,
+    capacity: dict[int, int] | None = None,
+    ram: int | None = None,
+    ram_max: int | None = None,
 ) -> Machine:
     return Machine(
         list(cfg.gpus),
@@ -882,6 +964,7 @@ def machine_from_config(
         mem_ok,
         capacity if cfg.packing else None,
         ram if cfg.ram_aware else None,
+        ram_max if cfg.ram_aware else None,
     )
 
 
@@ -942,7 +1025,9 @@ def cpu_reading(con) -> dict | None:
 
 def live_machine(cfg, con=None) -> Machine:
     con = con or db.connect()
-    return machine_from_config(cfg, mem_ok(cfg, gpu_readings(con)), _daemon_capacity(con), daemon_ram(con))
+    return machine_from_config(
+        cfg, mem_ok(cfg, gpu_readings(con)), _daemon_capacity(con), daemon_ram(con), db.get_kv(con, "ram_max")
+    )
 
 
 def daemon_ram(con) -> int | None:

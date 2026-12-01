@@ -684,3 +684,86 @@ def test_a_job_submitted_with_gpu_runs_only_there(q):
     assert q.job(jid)["gpus"] == [1] and q.job(jid)["only_gpus"] == [1]
     s = json.loads(q.gpushift("status", "--json").stdout)
     assert next(j for j in s["running"] + s["recent"] if j["id"] == jid)["only_gpus"] == [1]
+
+
+def _fake_ram(q, tmp_path, total: int, used: int, **env):
+    """Give the daemon a RAM reading the test can change while it runs."""
+    f = tmp_path / "ram.txt"
+    tmp = tmp_path / "ram.tmp"
+    tmp.write_text(f"{total},{used}")
+    os.replace(tmp, f)
+    if q.env.get("GPUSHIFT_FAKE_RAM") != str(f):
+        q.kill_daemon()
+        q.env.update(GPUSHIFT_FAKE_RAM=str(f), GPUSHIFT_NOTIFY_LOG=str(tmp_path / "toasts.txt"), **env)
+        q.start()
+        time.sleep(0.8)  # one reading
+
+
+def test_a_job_asking_for_more_ram_than_the_machine_has_is_rejected_at_submit(q):
+    r = q.gpushift("submit", "--no-start", "--cpu", "--ram", "100G", "--", PY, "-c", "pass", check=False)
+    assert r.returncode != 0 and "could never start" in r.stdout + r.stderr and "57.6 GB" in r.stdout + r.stderr
+    assert q.con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+    q.submit("--cpu", "--ram", "50G", "--", PY, "-c", "pass")  # under the 57.6 GB jobs may book
+
+
+def test_a_queued_job_that_became_too_big_is_reported_at_once(q):
+    q.gpushift("free")  # keep it queued
+    jid = q.submit("--cpu", "--ram", "50G", "--", PY, "-c", "pass")
+    q.write_config("ram_reserve_perc = 50\n")  # now jobs may book 32 GB at most
+    q.gpushift("resume")
+    q.wait_for(lambda: q.job(jid)["ram_note"], what="RAM warning")
+    assert "can never start here" in q.job(jid)["ram_note"] and q.state(jid) == "queued"
+    out = q.gpushift("status").stdout
+    assert f"job {jid} can't start: it needs 50.0 GB RAM, more than the 32.0 GB this machine has for jobs." in out
+    assert "other programs" not in out
+
+
+def test_session_is_told_when_ram_keeps_its_job_from_starting(q, tmp_path):
+    # 10 GB of RAM, 9.5 GB of it used by other programs: nothing is left for jobs.
+    _fake_ram(q, tmp_path, 10000, 9500, GPUSHIFT_RAM_WAIT="1")
+    env = dict(q.env, CLAUDE_CODE_SESSION_ID="sess-a")
+    r = subprocess.run(
+        [PY, "-m", "gpushift", "submit", "--json", "--no-start", "--cpu", "--ram", "2G", "--", PY, "-c", "pass"],
+        env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    jid = json.loads(r.stdout)["id"]
+    q.wait_for(lambda: q.job(jid)["ram_note"], what="RAM warning")
+    assert q.state(jid) == "queued"  # it is never cancelled
+    said = json.loads(_hook_notify(q, "sess-a").stdout)["hookSpecificOutput"]["additionalContext"]
+    assert f"job {jid}" in said and "needs 2.0 GB RAM, but only 0.0 GB is free for jobs" in said
+    assert _hook_notify(q, "sess-a").stdout == ""  # told once
+    toasts = (tmp_path / "toasts.txt").read_text()
+    assert f"job {jid}" in toasts and "can't start" in toasts
+    _fake_ram(q, tmp_path, 10000, 0)  # the other programs are gone
+    q.wait_state(jid, "done", timeout=30)
+
+
+def test_ram_running_out_requeues_the_newest_job_that_can_be_stopped_safely(q, tmp_path):
+    _fake_ram(q, tmp_path, 10000, 0)
+    # Both use far more than the 1 MB they asked for.
+    plain = q.submit("--cpu", "--ram", "1M", *ticker())
+    res = q.submit("--cpu", "--ram", "1M", *counter(tmp_path / "c", 100))
+    for j in (plain, res):
+        q.wait_state(j, "running")
+    q.wait_resumable(res)
+    q.wait_for(lambda: len(q.con.execute("SELECT value FROM kv WHERE key='job_ram'").fetchone()[0]) > 8, what="RAM use")
+    time.sleep(1.5)
+    assert q.state(res) == "running" and q.job(res)["ram_note"] is None  # plenty of RAM left: nobody minds
+
+    _fake_ram(q, tmp_path, 10000, 9800)  # 2% left
+    q.wait_for(lambda: q.job(res)["evictions"] == 1 and q.state(res) == "queued", what="job requeued")
+    j = q.job(res)
+    assert "running out of RAM" in j["note"] and "resume from checkpoint" in j["note"]
+    assert "stopped and put back" in j["ram_note"] and j["resume"] == 1
+    assert j["ram_mb"] >= j["peak_ram_mb"] > 1  # booked at what it really used
+    time.sleep(1.5)
+    # the job that can't be stopped safely is left alone, with a warning; the other waits for RAM
+    assert q.state(plain) == "running" and "more than the 0.0 GB it was booked for" in q.job(plain)["ram_note"]
+    assert q.state(res) == "queued"
+    toasts = (tmp_path / "toasts.txt").read_text()
+    assert f"job {res}" in toasts and "RAM ran low" in toasts
+
+    _fake_ram(q, tmp_path, 10000, 0)
+    q.wait_state(res, "done", timeout=40)
+    log = q.log(res)
+    assert "checkpointed at step" in log and "resumed at step" in log and "finished at step 100" in log

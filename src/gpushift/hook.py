@@ -325,7 +325,12 @@ def notify_session(data: dict) -> str | None:
         for j in jobs:
             db.update(con, j["id"], notified=1)
         stuck = db.take_stalled(con, session)
-    notes = ([notify.for_agent(jobs)] if jobs else []) + ([notify.stall_for_agent(stuck)] if stuck else [])
+        ram = db.take_ram_warned(con, session)
+    notes = (
+        ([notify.for_agent(jobs)] if jobs else [])
+        + ([notify.stall_for_agent(stuck)] if stuck else [])
+        + ([notify.ram_for_agent(ram)] if ram else [])
+    )
     return "\n\n".join(notes) or None
 
 
