@@ -168,10 +168,13 @@ MiB = 2**20
 
 
 def system_memory() -> tuple[int, int]:
-    """(total, in use) RAM in MiB. GPUSHIFT_FAKE_RAM="total,used" (MiB)
-    replaces the reading, for tests."""
+    """(total, in use) RAM in MiB. GPUSHIFT_FAKE_RAM="total,used" (MiB), or
+    a file that holds this, replaces the reading, for tests."""
     fake = os.environ.get("GPUSHIFT_FAKE_RAM")
     if fake:
+        if "," not in fake:
+            with open(fake, encoding="utf-8") as f:
+                fake = f.read()
         total, used = (int(x) for x in fake.split(","))
         return total, used
     vm = psutil.virtual_memory()

@@ -38,6 +38,7 @@ class Config:
     packing: bool = True  # jobs with a known GPU memory need may share a GPU
     ram_aware: bool = True  # jobs only start if their expected peak RAM fits
     ram_reserve_perc: int = 10  # % of RAM jobs never book, kept free as headroom
+    ram_low_perc: int = 5  # with less than this % of RAM left, a job using more than booked is requeued; 0 = never
     reorder_slack: int = 3600  # seconds a job may be passed to cut total waiting; 0 = off
     free_mode_default: str = "full"  # full | soft
     evict_timeout: int = 300  # seconds a resumable job gets to checkpoint before it is frozen
@@ -115,6 +116,10 @@ def load(detected: list[gpus_mod.GPU] | None = None) -> Config:
     if not isinstance(reserve, int) or not 0 <= reserve <= 90:
         raise ConfigError("ram_reserve_perc must be an integer between 0 and 90")
 
+    ram_low = raw.get("ram_low_perc", 5)
+    if not isinstance(ram_low, int) or not 0 <= ram_low <= 50:
+        raise ConfigError("ram_low_perc must be an integer between 0 and 50 (0: never stop a job for RAM)")
+
     reorder_slack = raw.get("reorder_slack", 3600)
     if not isinstance(reorder_slack, int) or reorder_slack < 0:
         raise ConfigError("reorder_slack must be a whole number of seconds >= 0 (0 turns reordering off)")
@@ -151,6 +156,7 @@ def load(detected: list[gpus_mod.GPU] | None = None) -> Config:
         packing=bool(raw.get("packing", True)),
         ram_aware=bool(raw.get("ram_aware", True)),
         ram_reserve_perc=reserve,
+        ram_low_perc=ram_low,
         reorder_slack=reorder_slack,
         free_mode_default=mode,
         evict_timeout=evict_timeout,
@@ -219,6 +225,12 @@ def template(detected: list[gpus_mod.GPU]) -> str:
 
 # % of RAM that jobs never book, kept free for the desktop and surprises.
 # ram_reserve_perc = 10
+
+# When less than this % of RAM is left and a running job uses more RAM than it
+# was booked for, the newest such job that is resumable or --restartable is
+# stopped and put back at the front of the queue, booked at what it really
+# used. Other jobs are never stopped. 0: never stop a job for RAM.
+# ram_low_perc = 5
 
 # A job may run ahead of its turn when that cuts the total waiting, e.g. a
 # short whole-machine job before a long one-GPU job. No job is pushed back by

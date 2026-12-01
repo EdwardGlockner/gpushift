@@ -89,6 +89,9 @@ class Machine:
     # MiB of RAM gpushift jobs may book in total (RAM minus use outside
     # gpushift minus a reserve); None turns the RAM check off.
     ram: int | None = None
+    # MiB of RAM jobs could book if no other program used any (RAM minus the
+    # reserve): a job that needs more can never start here. None = unknown.
+    ram_max: int | None = None
 
 
 RAM_UNKNOWN_MB = 2048  # RAM a job with no known need is booked at
@@ -242,12 +245,30 @@ def _gb(mb: float) -> str:
     return f"{mb / 1024:.1f} GB"
 
 
+def too_big(req: Req, machine: Machine) -> bool:
+    """Whether ``req`` needs more RAM than jobs can ever book on this machine,
+    so that no program closing would let it start."""
+    return machine.ram is not None and machine.ram_max is not None and ram_of(req) > machine.ram_max
+
+
+def ram_never(req: Req, machine: Machine) -> str | None:
+    """Why RAM alone keeps ``req`` from starting even if no other gpushift job
+    ran; None if it doesn't."""
+    if too_big(req, machine):
+        return f"needs {_gb(ram_of(req))} RAM, more than the {_gb(machine.ram_max)} this machine has for jobs"
+    if machine.ram is not None and ram_of(req) > machine.ram:
+        return f"needs {_gb(ram_of(req))} RAM, but only {_gb(machine.ram)} is free for jobs"
+    return None
+
+
 def never_fits(req: Req, machine: Machine) -> str | None:
     """Why ``req`` could not start even if no other gpushift job ran, given the
     RAM and GPU memory that programs outside gpushift leave; None if it could.
-    Such a job waits until those programs free memory."""
-    if machine.ram is not None and ram_of(req) > machine.ram:
-        return f"needs {_gb(ram_of(req))} RAM, but only {_gb(machine.ram)} is free for jobs"
+    Such a job waits until those programs free memory (or, when it needs more
+    RAM than the machine has for jobs, for good)."""
+    why = ram_never(req, machine)
+    if why:
+        return why
     gpus = req.allowed(machine.gpus)
     if req.only is not None and len(gpus) < max(req.n_gpus, 1):
         return f"is pinned to GPU {', '.join(map(str, req.only))}, which gpushift does not use"

@@ -21,6 +21,9 @@ log = logging.getLogger("gpushift.daemon")
 
 TICK = float(os.environ.get("GPUSHIFT_TICK", "1.0"))
 GPU_POLL = float(os.environ.get("GPUSHIFT_GPU_POLL", "5.0"))
+# A queued job is reported once RAM has kept it from starting for this many seconds.
+RAM_WAIT_NOTIFY = float(os.environ.get("GPUSHIFT_RAM_WAIT", "600"))
+RAM_LOW_POLLS = 2  # readings in a row that must show RAM running out before a job is stopped
 
 
 # ---------------------------------------------------------------- locking
@@ -145,6 +148,11 @@ class Daemon:
         self.procs: dict[int, int] | None = None  # pid -> GPU MiB, from the last poll
         self.capacity: dict[int, int] | None = None  # MiB per GPU packed jobs may book
         self.ram: int | None = None  # MiB of RAM jobs may book in total
+        self.ram_max: int | None = None  # ... if no other program used any (RAM minus the reserve)
+        self.ram_left: tuple[int, int] | None = None  # (MiB of RAM not in use, MiB of RAM), last reading
+        self.ram_low_polls = 0  # readings in a row with less than ram_low_perc of RAM left
+        self.ram_wait: dict[int, float] = {}  # queued job id -> since when RAM keeps it from starting
+        self.ram_told: set[tuple] = set()  # RAM warnings given: (job id, "wait") or (job id, attempt, "over"/"stop")
         self.cpu: cpustat.Sampler | None = None  # made when a dashboard first asks (slow to set up on Windows)
         self.snap: _proc.Snapshot | None = None  # process tree, taken once per poll
         self.job_pids: dict[int, set[int]] = {}  # job id -> its processes (runner and job), per poll
@@ -164,6 +172,7 @@ class Daemon:
         self.cfg_mtime = m
         try:
             self.cfg = config.load()
+            self.last_gpu_poll = 0.0  # the GPUs and the RAM for jobs follow the config: read them again now
             log.info("config reloaded: %s", self.cfg.to_dict())
         except config.ConfigError as e:
             log.error("config invalid, keeping previous: %s", e)
@@ -183,6 +192,7 @@ class Daemon:
             log.warning("%s", e)
         self.read_job_processes()
         self.measure_ram()
+        self.check_ram()
         self.procs = gpus.per_process(set().union(*self.job_pids.values()))
         self.measure_jobs()
         self.measure_cpu_use()
@@ -303,18 +313,101 @@ class Daemon:
                     with db.tx(self.con):
                         db.update(self.con, j["id"], peak_ram_mb=peak)
             self.ram = control.ram_capacity(total, used, resident, self.cfg.ram_reserve_perc)
+            self.ram_max = int(total * (100 - self.cfg.ram_reserve_perc) / 100)
+            self.ram_left = (max(0, total - used), total)
         except Exception:  # never let a reading stop the scheduler
             log.exception("RAM reading failed")
-            self.ram, job_ram = None, {}
+            self.ram, self.ram_max, self.ram_left, job_ram = None, None, None, {}
         db.set_kv(self.con, "job_ram", job_ram)
         db.set_kv(self.con, "ram_capacity", self.ram)
+        db.set_kv(self.con, "ram_max", self.ram_max)
         db.set_kv(self.con, "ram_capacity_at", time.time())
+
+    def ram_warn(self, j: dict, key: tuple, note: str, title: str) -> None:
+        """Record a RAM warning for a job (its session hears it from the hook
+        or `gpushift wait`) and show it on the desktop. Once per ``key``."""
+        self.ram_told.add(key)
+        with db.tx(self.con):
+            db.update(self.con, j["id"], where_state=("queued", *db.ACTIVE), ram_note=note, ram_told=0)
+        log.warning("job %s: %s", j["id"], note)
+        if self.cfg.notify_desktop != "off":
+            what = f"job {j['id']} ({j['tag']})" if j.get("tag") else f"job {j['id']}"
+            notify.desktop(f"gpushift: {what} {title}", note[:200])
+
+    def check_ram(self) -> None:
+        """Say so when RAM keeps a queued job from starting or a running job
+        uses more than it was booked for, and make room when RAM runs out."""
+        try:
+            machine = control.machine_from_config(self.cfg, None, None, self.ram, self.ram_max)
+            if machine.ram is None or self.ram_left is None or db.get_mode(self.con) != "normal":
+                self.ram_wait, self.ram_low_polls = {}, 0
+                return
+            self.check_ram_waits(machine)
+            self.check_ram_use(machine)
+        except Exception:  # never let a check stop the scheduler
+            log.exception("RAM check failed")
+
+    def check_ram_waits(self, machine: scheduler.Machine) -> None:
+        """Queued jobs that RAM alone keeps from starting, whatever the other jobs do."""
+        now = time.time()
+        waits: dict[int, float] = {}
+        for j in db.queued(self.con):
+            j["ram_need"] = control.ram_need(self.con, j, machine.ram_max)
+            req = control.req_of(j)
+            why = scheduler.ram_never(req, machine)
+            if why is None:
+                continue
+            since = waits[j["id"]] = self.ram_wait.get(j["id"], now)
+            big = scheduler.too_big(req, machine)
+            if (j["id"], "wait") in self.ram_told or (not big and now - since < RAM_WAIT_NOTIFY):
+                continue
+            self.ram_warn(j, (j["id"], "wait"), notify.ram_wait_text(why, big, now - since), "can't start")
+        self.ram_wait = waits
+
+    def check_ram_use(self, machine: scheduler.Machine) -> None:
+        """Running jobs that use more RAM than they were booked for: a warning
+        when the jobs together are over what they may book, and, when the
+        machine is about to run out of RAM, the newest of them that can safely
+        be stopped goes back to the queue."""
+        left, total = self.ram_left
+        perc = self.cfg.ram_low_perc
+        low = perc > 0 and left < total * perc / 100
+        self.ram_low_polls = self.ram_low_polls + 1 if low else 0
+        active = db.active(self.con)
+        over = control.ram_over(self.con, active, machine.ram_max)
+        if not over:
+            return
+        if low or control.ram_booked_total(self.con, active, machine.ram_max) > machine.ram:
+            for j, used, booked in over:
+                key = (j["id"], j["attempts"], "over")
+                if key not in self.ram_told:
+                    text = notify.ram_over_text(used, booked, left if low else None)
+                    self.ram_warn(j, key, text, "uses more RAM than booked")
+        if self.ram_low_polls < RAM_LOW_POLLS or any(j["state"] == "evicting" for j in active):
+            return  # not sure yet, or a job is already on its way out
+        safe = [
+            (j, used, booked)
+            for j, used, booked in over
+            if j["pid"]
+            and (j["id"], j["attempts"], "stop") not in self.ram_told  # one try per run
+            and (control.is_resumable(j) or j["restartable"])
+        ]
+        if not safe:
+            return
+        j, used, booked = max(safe, key=lambda s: s[0]["started_at"] or 0.0)
+        key = (j["id"], j["attempts"], "stop")
+        if control.evict_for_ram(self.con, j):
+            self.ram_low_polls = 0
+            text = notify.ram_stopped_text(used, booked, left, control.is_resumable(j))
+            self.ram_warn(j, key, text, "was stopped: RAM ran low")
+        else:
+            self.ram_told.add(key)
 
     def mem_ok(self) -> set[int] | None:
         return control.mem_ok(self.cfg, self.gpu_state)
 
     def schedule(self) -> None:
-        machine = control.machine_from_config(self.cfg, self.mem_ok(), self.capacity, self.ram)
+        machine = control.machine_from_config(self.cfg, self.mem_ok(), self.capacity, self.ram, self.ram_max)
         now = time.time()
         with db.tx(self.con):
             if db.get_mode(self.con) != "normal":

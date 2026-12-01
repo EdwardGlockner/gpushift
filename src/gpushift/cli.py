@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import __version__, autostart, config, control, daemon, db, gpus, nodes, notify, paths, scheduler
 from ._proc import NO_WINDOW
-from .scheduler import PRESETS, RAM_UNKNOWN_MB, PresetError, preset_requirements
+from .scheduler import PRESETS, PresetError, preset_requirements
 
 
 class CLIError(Exception):
@@ -198,6 +198,7 @@ def job_public(con, j: dict) -> dict:
         "after": j.get("after_ids") or [],
         "only_gpus": j.get("only_gpus") or [],  # --gpu: the GPUs it may run on; [] = any
         "stall": stall_public(con, j),  # why it looks stuck, or None
+        "ram_note": j.get("ram_note"),  # the daemon's last warning about its RAM, or None
         "log": str(paths.log_file(j["id"])),
         "note": j["note"],
         "node": j.get("node"),  # --node: the machine it may run on ("any", a name); None = this one
@@ -388,6 +389,18 @@ def cmd_submit(a) -> int:
     if preset == "light" and not there and cfg.shared_gpu is None:
         raise CLIError("--light needs a shared GPU, but none is configured")
     only = parse_gpu_pin(a.gpu, cfg, preset, req["n_gpus"]) if a.gpu else None
+    ram_mb = parse_size(a.ram) if a.ram else None
+    # A job that asks for more RAM than jobs can ever book would wait for good.
+    most = info.get("ram_max_mb") if there else control.ram_ceiling(cfg)
+    if ram_mb and most is not None and ram_mb > most:
+        where = node if there else "this machine"
+        hint = "" if there else f" (its RAM minus ram_reserve_perc = {cfg.ram_reserve_perc})"
+        any_ = (
+            ". --node any needs a job this machine could run too; name the machine instead" if node == nodes.ANY else ""
+        )
+        raise CLIError(
+            f"--ram {a.ram}: {where} has only {most / 1024:.1f} GB RAM for jobs{hint}, so this job could never start{any_}"
+        )
 
     cwd = os.getcwd()
     check_program_name(cmd)
@@ -425,7 +438,7 @@ def cmd_submit(a) -> int:
             resumable=int(a.resumable),
             restartable=int(a.restartable),
             vram_mb=parse_size(a.vram) if a.vram else None,
-            ram_mb=parse_size(a.ram) if a.ram else None,
+            ram_mb=ram_mb,
             after_ids=after or None,
             only_gpus=only,
             node=node,
@@ -671,12 +684,13 @@ def ram_status(con, cfg, running: list[dict]) -> dict | None:
     budget = control.daemon_ram(con) if cfg.ram_aware else None
     if budget is None:
         return None
-    job_ram = {int(k): v for k, v in (db.get_kv(con, "job_ram") or {}).items()}
-    booked = 0
-    for j in running:
-        b = control.ram_booked(control.ram_need(con, j), j, job_ram.get(j["id"]))
-        booked += RAM_UNKNOWN_MB if b is None else b
-    return {"booked_mb": booked, "budget_mb": budget, "in_use_mb": sum(job_ram.values())}
+    most = db.get_kv(con, "ram_max")
+    return {
+        "booked_mb": control.ram_booked_total(con, running, most),
+        "budget_mb": budget,
+        "in_use_mb": sum(control.job_ram(con).values()),
+        "max_mb": most,  # the budget if no other program used any RAM: a job that needs more can never start
+    }
 
 
 def cmd_status(a) -> int:
@@ -698,6 +712,8 @@ def cmd_status(a) -> int:
     dm = "running" if s["daemon"]["running"] else "NOT RUNNING (`gpushift start`)"
     ram = s["ram"]
     ram_txt = f"  |  RAM booked: {ram['booked_mb'] / 1024:.1f}/{ram['budget_mb'] / 1024:.1f} GB" if ram else ""
+    if ram and ram["booked_mb"] > ram["budget_mb"]:
+        ram_txt += " (overbooked)"
     print(
         f"gpushift  mode: {mode_txt}  |  daemon: {dm}  |  slots: {s['slots']['used']}/{s['slots']['total']} used{ram_txt}"
     )
@@ -941,7 +957,9 @@ def cmd_wait(a) -> int:
         if j:
             ev = j["evictions"] or 0
             extra = (
-                f"; it was evicted {ev}x when the user freed the GPUs and resumed from its own checkpoint" if ev else ""
+                f"; it was evicted {ev}x (the user freed the GPUs, or RAM ran low) and resumed from its own checkpoint"
+                if ev
+                else ""
             )
             print(f"job {a.id} {j['state']} (exit code {j['exit_code']}{extra})")
             if j["state"] == "failed" and j["note"]:
@@ -954,9 +972,14 @@ def cmd_wait(a) -> int:
             return 0 if j["state"] == "done" else (j["exit_code"] or 1)
         with db.tx(con):
             stuck = db.take_stalled(con, None, a.id)
-        if stuck:
-            print(notify.stall_for_agent(stuck))
-            print(f"job {a.id} is still running; run `gpushift wait {a.id}` again to keep waiting.")
+            ram = db.take_ram_warned(con, None, a.id)
+        if stuck or ram:
+            print(
+                "\n\n".join(
+                    ([notify.stall_for_agent(stuck)] if stuck else []) + ([notify.ram_for_agent(ram)] if ram else [])
+                )
+            )
+            print(f"job {a.id} has not ended; run `gpushift wait {a.id}` again to keep waiting.")
             return 3
         if deadline and time.time() > deadline:
             print(f"job {a.id} still {db.get_job(con, a.id)['state']} (timed out waiting)")
@@ -991,12 +1014,16 @@ def wait_for_mine(a) -> int:
             for j in ended:
                 db.update(con, j["id"], notified=1)
             stuck = db.take_stalled(con, session)
-        if stuck and not ended:
-            print(notify.stall_for_agent(stuck))
-            print("It is still running: run `gpushift wait` in the background again to hear when your next job ends.")
+            ram = db.take_ram_warned(con, session)
+        warn = "\n\n".join(
+            ([notify.stall_for_agent(stuck)] if stuck else []) + ([notify.ram_for_agent(ram)] if ram else [])
+        )
+        if warn and not ended:
+            print(warn)
+            print("It has not ended: run `gpushift wait` in the background again to hear when your next job ends.")
             return 0
-        if stuck:
-            print(notify.stall_for_agent(stuck) + "\n")
+        if warn:
+            print(warn + "\n")
         if ended:
             print(notify.for_agent(ended))
             left = open_jobs()

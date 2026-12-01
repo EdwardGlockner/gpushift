@@ -256,6 +256,9 @@ def test_ram_need_booking_and_budget(tmp_path):
     assert control.ram_need(con, j) == int(5000 * control.PACK_MARGIN + control.PACK_EXTRA_MB)
     assert control.ram_need(con, {**j, "ram_mb": 12000}) == 12000  # --ram wins
     assert control.ram_need(con, {**j, "command": "new"}) is None
+    # the margin never makes a job that ran here need more than jobs can book at all
+    assert control.ram_need(con, j, cap=5500) == 5500
+    assert control.ram_need(con, {**j, "ram_mb": 12000}, cap=5500) == 12000  # what the user asked for stands
     # Running jobs: never booked below what they use or already peaked at.
     assert control.ram_booked(4000, {"peak_ram_mb": 7000}, 1000) == 7000
     assert control.ram_booked(4000, {"peak_ram_mb": None}, 1000) == 4000

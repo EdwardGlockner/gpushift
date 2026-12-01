@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     only_gpus TEXT,                   -- JSON list: the GPUs it may run on (--gpu); NULL = any
     stall_note TEXT,                  -- why the daemon thinks it may be stuck (set once)
     stall_told INTEGER NOT NULL DEFAULT 0,  -- its session was told it may be stuck
+    ram_note TEXT,                    -- the daemon's last warning about its RAM (can't start, uses more than booked)
+    ram_told INTEGER NOT NULL DEFAULT 0,  -- its session was told that
+    evict_why TEXT,                   -- why it is being evicted: NULL = `gpushift free`, 'ram' = RAM ran low
     evict_requested_at REAL,
     total_runtime REAL NOT NULL DEFAULT 0,
     note TEXT,
@@ -124,6 +127,9 @@ ADDED_COLUMNS = [
     ("origin", "TEXT"),
     ("origin_id", "INTEGER"),
     ("origin_acked", "INTEGER NOT NULL DEFAULT 0"),
+    ("ram_note", "TEXT"),
+    ("ram_told", "INTEGER NOT NULL DEFAULT 0"),
+    ("evict_why", "TEXT"),
 ]
 
 
@@ -408,4 +414,18 @@ def take_stalled(con, session: str | None, job_id: int | None = None) -> list[di
     jobs = [decode(r) for r in rows]
     for j in jobs:
         update(con, j["id"], stall_told=1)
+    return jobs
+
+
+def take_ram_warned(con, session: str | None, job_id: int | None = None) -> list[dict]:
+    """This session's unfinished jobs (or just job ``job_id``) with a RAM
+    warning nobody was told about; marks them as told (call inside a tx)."""
+    sql = "SELECT * FROM jobs WHERE state NOT IN ('done','failed','cancelled') AND ram_note IS NOT NULL AND ram_told=0 AND "
+    rows = con.execute(
+        sql + ("id=?" if job_id is not None else "session IS ?") + " ORDER BY id",
+        (job_id if job_id is not None else session,),
+    ).fetchall()
+    jobs = [decode(r) for r in rows]
+    for j in jobs:
+        update(con, j["id"], ram_told=1)
     return jobs

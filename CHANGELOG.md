@@ -18,6 +18,25 @@
   `elsewhere` (unfinished jobs on them or waiting for one); jobs have `node`
   and `on_node`.
 - README: workflows to copy, and when to use task-spooler, Slurm or Ray instead.
+- `gpushift submit --ram` is rejected when it asks for more RAM than the
+  machine (or the `--node` machine) has for jobs, instead of queueing a job
+  that could never start. A job already queued that became too big (the
+  reserve was raised) says so in `status`, without blaming other programs.
+- A queued job that RAM has kept from starting for 10 minutes is reported
+  once: a desktop notification, and its Claude session is told. It stays
+  queued and starts by itself when RAM frees up.
+- A running job that uses more RAM than it was booked for is reported the same
+  way once the jobs together use more than they may book. When less than
+  `ram_low_perc` (5%) of RAM is left, the newest such job that is resumable or
+  `--restartable` is stopped and put back at the front of the queue, booked at
+  what it really used; other jobs are never stopped. `ram_low_perc = 0` turns
+  this off. `status` marks the RAM line `(overbooked)`.
+- A RAM need learned from earlier runs is never more than the machine has for
+  jobs, so its safety margin can't keep a job that ran here before from starting.
+- Jobs are handed to another machine only when their RAM fits there; one
+  submitted for a machine that can never fit it fails with the reason.
+- `gpushift status --json`: jobs have `ram_note`, `ram` has `max_mb`.
+- Fixed: a join token that began with `-` could not be passed to `gpushift join --token`.
 
 ## 0.1.18 (2026-11-27)
 

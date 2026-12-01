@@ -257,6 +257,31 @@ def test_only_what_the_machine_can_start_now_is_handed_over(q):
     assert db.get_job(con, big)["on_node"] is None
 
 
+def test_a_job_goes_only_where_its_ram_fits(q):
+    con = q.con
+    small, big, huge = queue_job(con), queue_job(con, ram_mb=12000), queue_job(con, ram_mb=90000)
+    info = {"gpus": [{}, {}], "slots": 6, "ram_max_mb": 58000}
+
+    def sync(seq, **cap):
+        return [s["origin_id"] for s in nodes.handle_sync(con, "rig", dict(report(seq, **cap), info=info))["assign"]]
+
+    # 3 GB left for jobs there: the 12 GB job stays, the one with no known need (counts as 2 GB) goes
+    assert sync(1, ram_free_mb=3000) == [small]
+    with db.tx(con):
+        db.update(con, small, state="done", ended_at=time.time())
+    assert sync(2, ram_free_mb=1000) == []
+    assert db.get_job(con, big)["on_node"] is None
+    # submitted for that machine alone, which can never start it: it fails with the reason
+    j = db.get_job(con, huge)
+    assert j["state"] == "failed" and "more than the 56.6 GB that machine has for jobs" in j["note"]
+    assert sync(3, ram_free_mb=20000) == [big]
+    # a machine that doesn't report its RAM (older gpushift) is not held back
+    other = queue_job(con, ram_mb=12000)
+    with db.tx(con):
+        db.update(con, big, state="done", ended_at=time.time())
+    assert [s["origin_id"] for s in nodes.handle_sync(con, "rig", report(4))["assign"]] == [other]
+
+
 def test_the_end_is_recorded_only_once_all_output_has_arrived(q):
     import base64
 

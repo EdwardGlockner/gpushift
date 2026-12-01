@@ -113,6 +113,56 @@ def stall_for_agent(jobs: list[dict]) -> str:
     )
 
 
+def _gb(mb: float) -> str:
+    return f"{mb / 1024:.1f} GB"
+
+
+def ram_wait_text(why: str, too_big: bool, waited: float) -> str:
+    """Why RAM keeps a queued job from starting (why: scheduler.ram_never)."""
+    if too_big:
+        return (
+            f"it {why}, so it can never start here. Cancel it and submit it again with a lower --ram "
+            "(or lower ram_reserve_perc in the config)"
+        )
+    return (
+        f"it {why} (other programs use the rest) and has waited {_dur(waited)} for that. "
+        "It stays queued and starts by itself once enough RAM is free"
+    )
+
+
+def ram_over_text(used_mb: int, booked_mb: int, left_mb: int | None = None) -> str:
+    """A running job uses more RAM than it was booked for (left_mb: RAM left
+    on the machine, when that is low)."""
+    t = f"it uses {_gb(used_mb)} RAM, more than the {_gb(booked_mb)} it was booked for"
+    if left_mb is None:
+        return t + ", and the jobs together now use more RAM than gpushift may give them"
+    return t + f", and the machine has only {_gb(left_mb)} RAM left"
+
+
+def ram_stopped_text(used_mb: int, booked_mb: int, left_mb: int, resumable: bool) -> str:
+    """A running job was stopped and requeued because RAM ran low."""
+    return (
+        f"it was stopped and put back at the front of the queue: the machine had only {_gb(left_mb)} RAM left "
+        f"and it used {_gb(used_mb)}, more than the {_gb(booked_mb)} it was booked for. It "
+        + ("resumes from its checkpoint" if resumable else "runs again from the start (restartable)")
+        + " when the RAM it really used is free"
+    )
+
+
+def ram_for_agent(jobs: list[dict]) -> str:
+    """The note added to a Claude session when RAM gets in the way of its jobs."""
+    lines = []
+    for j in jobs:
+        what = f"job {j['id']} ({j['tag']})" if j.get("tag") else f"job {j['id']}"
+        lines.append(f"- {what}: {j['ram_note']}.")
+    return (
+        "Warning from the gpushift GPU queue about RAM:\n"
+        + "\n".join(lines)
+        + "\nSee `gpushift status`. Next time, tell gpushift what such a job needs with `--ram`; "
+        "gpushift never cancels a job by itself."
+    )
+
+
 def after_clear(jobs: list[dict]) -> str:
     """The note added to a session started by /clear: the jobs the
     conversation before it submitted are now its own."""
