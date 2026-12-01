@@ -172,6 +172,7 @@ class Daemon:
         self.cfg_mtime = m
         try:
             self.cfg = config.load()
+            self.last_gpu_poll = 0.0  # the GPUs and the RAM for jobs follow the config: read them again now
             log.info("config reloaded: %s", self.cfg.to_dict())
         except config.ConfigError as e:
             log.error("config invalid, keeping previous: %s", e)
