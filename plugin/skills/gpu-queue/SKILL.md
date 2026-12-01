@@ -28,12 +28,15 @@ jobs (OOM, slowdowns, corrupt results), so don't do it.
    `gpushift priority` or `gpushift swap`: the user alone decides what moves up,
    and does it themselves. Don't ask or suggest that a job be moved up, even if
    yours waits a long time; at most report its estimated start when relevant.
-6. **Never run `gpushift free` or `gpushift resume`.** They pause or resume every session's
+6. **Don't pass `--node`, and never run `gpushift serve`, `gpushift join` or `gpushift token`.** Which
+   machine runs a job is the user's choice; jobs go where their config says. `gpushift nodes`
+   shows the other machines, and `gpushift status` shows jobs that run on them.
+7. **Never run `gpushift free` or `gpushift resume`.** They pause or resume every session's
    GPU work and are reserved for the user (`/gpushift:free`, `/gpushift:resume`). If the user asks you
    to pause, free or stop the GPUs, show them `gpushift status` and tell them to run
    `/gpushift:free` (`/gpushift:free --soft` only freezes) and later `/gpushift:resume`. Don't go hunting
    through `nvidia-smi` or other tools.
-7. **Let gpushift wake you; don't block or poll.** Right after submitting, run
+8. **Let gpushift wake you; don't block or poll.** Right after submitting, run
    `gpushift wait` as a *background* command (`run_in_background`). It exits when the
    next of your jobs ends and says how it went, which wakes you up even if you were
    idle. Then read `gpushift logs <id>`, act on the result, and start `gpushift wait`
@@ -44,26 +47,26 @@ jobs (OOM, slowdowns, corrupt results), so don't do it.
    a job **looks stuck** (far past its estimate and silent for a long time), read its
    log; if it is hung or its settings make it hopelessly slow, cancel it yourself
    with `gpushift cancel <id>` (gpushift never does) and fix the cause before resubmitting.
-8. **Make new training scripts resumable** with `gpushift.checkpoint` (below), so the
+9. **Make new training scripts resumable** with `gpushift.checkpoint` (below), so the
    user can free the GPUs without losing progress. If a job is safe to stop and run
    again from the start (an eval that skips tasks it already finished, a benchmark,
    a short job), submit it with `--restartable`: `/gpushift:free` then stops it and puts
    it back at the front instead of freezing it on the GPU.
-9. **Give an `--eta` when you can.** Besides better start estimates, a job with an
+10. **Give an `--eta` when you can.** Besides better start estimates, a job with an
    estimate may run on a GPU that would otherwise sit idle while a bigger job waits.
-10. **Chain dependent jobs with `--after`** instead of waiting and polling: submit
+11. **Chain dependent jobs with `--after`** instead of waiting and polling: submit
     the training run, then `gpushift submit --light --after <train id> -- python eval.py`.
     The eval starts once training has finished successfully, and is cancelled if
     training fails (so check why before resubmitting). Submitting jobs one after
     another does not make them run in that order: they may run side by side.
-11. **Give `--vram` when you know the memory need** (e.g. `--vram 5G` for a small
+12. **Give `--vram` when you know the memory need** (e.g. `--vram 5G` for a small
     fine-tune measured before). Jobs with a known need can share a GPU instead of
     waiting for a whole one. gpushift also learns it from earlier runs of the same
     command, so don't guess wildly: an underestimate can make a job run out of memory.
     Likewise **`--ram 12G`** for a job that needs a lot of RAM: a job only starts
     when its RAM fits beside the running jobs (unknown jobs count as 2 GB until
     gpushift has seen one run of them).
-12. **Pin with `--gpu` only when the card matters**, e.g. timings or throughput you
+13. **Pin with `--gpu` only when the card matters**, e.g. timings or throughput you
     will compare with an earlier run on that GPU: `--gpu 0` or `--gpu 1070` (part of
     the name). A pinned job waits for its GPU even when another one is idle, so
     don't pin otherwise. `gpushift status` lists each GPU's number and name.

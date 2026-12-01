@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import _proc, config, control, cpustat, db, gpus, notify, paths, scheduler
+from . import _proc, config, control, cpustat, db, gpus, nodes, notify, paths, scheduler
 
 log = logging.getLogger("gpushift.daemon")
 
@@ -149,6 +149,7 @@ class Daemon:
         self.snap: _proc.Snapshot | None = None  # process tree, taken once per poll
         self.job_pids: dict[int, set[int]] = {}  # job id -> its processes (runner and job), per poll
         self.cpu_seen: dict[int, tuple[float, float]] = {}  # job id -> (when, CPU seconds its processes had used)
+        self.listener = nodes.Listener()  # for machines that joined this one (`gpushift serve`)
 
     def _cfg_mtime(self) -> float:
         try:
@@ -376,6 +377,7 @@ class Daemon:
         for jid, dep, state in control.cancel_orphans(self.con):
             log.info("job %s cancelled: job %s, which it waited for, %s", jid, dep, state)
         self.poll_gpus()
+        self.listener.check(self.con)
         self.schedule()
         self.notify_ended()
 
@@ -402,6 +404,7 @@ class Daemon:
             from . import ui
 
             ui.serve(self.cfg.ui_port)
+        nodes.start_worker()  # reports to the machine this one joined, if any (`gpushift join`)
         while True:
             try:
                 self.tick()

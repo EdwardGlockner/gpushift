@@ -60,7 +60,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     stall_told INTEGER NOT NULL DEFAULT 0,  -- its session was told it may be stuck
     evict_requested_at REAL,
     total_runtime REAL NOT NULL DEFAULT 0,
-    note TEXT
+    note TEXT,
+    node TEXT,                        -- where it may run (--node): NULL = here, a machine's name, or 'any'
+    on_node TEXT,                     -- the machine it was handed to; its state then mirrors that machine's
+    origin TEXT,                      -- on a machine that joined another: the address the job came from
+    origin_id INTEGER,                -- ... and its job id there
+    origin_acked INTEGER NOT NULL DEFAULT 0  -- ... which has recorded how it ended
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
@@ -72,6 +77,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     claude_ctime REAL NOT NULL,
     seen_at REAL NOT NULL,
     cleared_into TEXT                 -- the session /clear replaced it with
+);
+-- Machines that joined this one (`gpushift join`) and run jobs for it.
+CREATE TABLE IF NOT EXISTS nodes (
+    name TEXT PRIMARY KEY,
+    first_seen REAL NOT NULL,
+    seen_at REAL NOT NULL,
+    seq INTEGER NOT NULL DEFAULT 0,   -- number of its last report (older ones are replays)
+    info TEXT NOT NULL                -- JSON: what it last reported about itself
 );
 """
 
@@ -106,6 +119,11 @@ ADDED_COLUMNS = [
     ("only_gpus", "TEXT"),
     ("stall_note", "TEXT"),
     ("stall_told", "INTEGER NOT NULL DEFAULT 0"),
+    ("node", "TEXT"),
+    ("on_node", "TEXT"),
+    ("origin", "TEXT"),
+    ("origin_id", "INTEGER"),
+    ("origin_acked", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -165,16 +183,64 @@ def get_job(con, job_id: int) -> dict | None:
 
 
 def queued(con) -> list[dict]:
-    return [decode(r) for r in con.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY position, id")]
-
-
-def active(con) -> list[dict]:
+    """Jobs waiting to run on this machine."""
     return [
         decode(r)
         for r in con.execute(
-            "SELECT * FROM jobs WHERE state IN ('running','frozen','evicting') ORDER BY started_at, id"
+            "SELECT * FROM jobs WHERE state='queued' AND on_node IS NULL AND (node IS NULL OR node='any') "
+            "ORDER BY position, id"
         )
     ]
+
+
+def active(con) -> list[dict]:
+    """Jobs with processes on this machine."""
+    return [
+        decode(r)
+        for r in con.execute(
+            "SELECT * FROM jobs WHERE state IN ('running','frozen','evicting') AND on_node IS NULL "
+            "ORDER BY started_at, id"
+        )
+    ]
+
+
+def unassigned(con, node: str | None = None) -> list[dict]:
+    """Queued jobs no machine has yet: all of them, or those ``node`` may take."""
+    sql = "SELECT * FROM jobs WHERE state='queued' AND on_node IS NULL"
+    args: tuple = ()
+    if node is not None:
+        sql, args = sql + " AND node IN (?, 'any') AND cancel_requested=0", (node,)
+    return [decode(r) for r in con.execute(sql + " ORDER BY position, id", args)]
+
+
+def elsewhere(con) -> list[dict]:
+    """Unfinished jobs that are on another machine, or wait for one."""
+    return [
+        decode(r)
+        for r in con.execute(
+            "SELECT * FROM jobs WHERE state NOT IN ('done','failed','cancelled') "
+            "AND (on_node IS NOT NULL OR (node IS NOT NULL AND node != 'any')) ORDER BY position, id"
+        )
+    ]
+
+
+def on_node(con, name: str) -> list[dict]:
+    """Unfinished jobs handed to the machine ``name``."""
+    return [
+        decode(r)
+        for r in con.execute(
+            "SELECT * FROM jobs WHERE on_node=? AND state NOT IN ('done','failed','cancelled') ORDER BY id", (name,)
+        )
+    ]
+
+
+def nodes(con) -> list[dict]:
+    out = []
+    for r in con.execute("SELECT * FROM nodes ORDER BY name"):
+        d = dict(r)
+        d["info"] = json.loads(d["info"])
+        out.append(d)
+    return out
 
 
 def recent(con, limit: int = 5) -> list[dict]:
@@ -227,7 +293,7 @@ def insert_job(con, **fields) -> int:
 def history_runtimes(con, command: str, project: str | None, limit: int = 10) -> list[float]:
     rows = con.execute(
         "SELECT total_runtime FROM jobs WHERE state='done' AND command=? AND project IS ? "
-        "AND total_runtime > 0 ORDER BY ended_at DESC LIMIT ?",
+        "AND total_runtime > 0 AND on_node IS NULL ORDER BY ended_at DESC LIMIT ?",
         (command, project, limit),
     ).fetchall()
     return [r["total_runtime"] for r in rows]
@@ -237,7 +303,7 @@ def history_runs(con, command: str, project: str | None, limit: int = 10) -> lis
     """(runtime, GPUs it ran on) of recent successful runs, newest first."""
     rows = con.execute(
         "SELECT total_runtime, gpus FROM jobs WHERE state='done' AND command=? AND project IS ? "
-        "AND total_runtime > 0 ORDER BY ended_at DESC LIMIT ?",
+        "AND total_runtime > 0 AND on_node IS NULL ORDER BY ended_at DESC LIMIT ?",
         (command, project, limit),
     ).fetchall()
     return [(r["total_runtime"], json.loads(r["gpus"]) if r["gpus"] else []) for r in rows]
@@ -248,7 +314,7 @@ def eta_runs(con, limit: int) -> list[tuple[str | None, float, int]]:
     and were never evicted, newest first."""
     rows = con.execute(
         "SELECT project, total_runtime, eta_seconds FROM jobs WHERE state='done' AND eta_seconds > 0 "
-        "AND evictions=0 AND total_runtime > 0 ORDER BY ended_at DESC LIMIT ?",
+        "AND evictions=0 AND total_runtime > 0 AND on_node IS NULL ORDER BY ended_at DESC LIMIT ?",
         (limit,),
     ).fetchall()
     return [(r["project"], r["total_runtime"], r["eta_seconds"]) for r in rows]
@@ -259,7 +325,8 @@ def single_gpu_runs(con, limit: int) -> list[tuple[str, str | None, int, float]]
     stayed on one GPU (never evicted), newest first."""
     rows = con.execute(
         "SELECT command, project, gpus, total_runtime FROM jobs WHERE state='done' AND n_gpus=1 "
-        "AND evictions=0 AND total_runtime > 0 AND gpus IS NOT NULL ORDER BY ended_at DESC LIMIT ?",
+        "AND evictions=0 AND total_runtime > 0 AND gpus IS NOT NULL AND on_node IS NULL "
+        "ORDER BY ended_at DESC LIMIT ?",
         (limit,),
     ).fetchall()
     out = []

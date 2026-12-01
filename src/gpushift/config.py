@@ -44,6 +44,8 @@ class Config:
     notify_desktop: str = "failures"  # all | failures | off
     ui_port: int = 8237  # web dashboard on 127.0.0.1; 0 turns it off
     hook: HookConfig = field(default_factory=HookConfig)
+    default_node: str = "local"  # where jobs run without --node: local, any, or a machine's name
+    agents_may_use_nodes: bool = False  # Claude sessions may submit with --node
     detected: list[gpus_mod.GPU] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict:
@@ -132,7 +134,14 @@ def load(detected: list[gpus_mod.GPU] | None = None) -> Config:
     if not isinstance(ui_port, int) or not 0 <= ui_port <= 65535:
         raise ConfigError("ui_port must be a port number (0 turns the dashboard off)")
 
+    n = raw.get("nodes", {}) or {}
+    default_node = n.get("default", "local")
+    if not isinstance(default_node, str) or not default_node.strip():
+        raise ConfigError('[nodes] default must be "local", "any" or the name of a machine')
+
     return Config(
+        default_node=default_node.strip(),
+        agents_may_use_nodes=bool(n.get("agents", False)),
         gpus=list(vis),
         slots=slots,
         shared_gpu=shared,
@@ -223,6 +232,14 @@ def template(detected: list[gpus_mod.GPU]) -> str:
 [notify]
 # Desktop notifications when jobs end: "all", "failures" or "off".
 # desktop = "failures"
+
+[nodes]
+# Other machines that run jobs for this one (`gpushift serve`, `gpushift join`).
+# Where a job runs when it is submitted without --node: "local" (here), "any"
+# (here or on a machine that joined, whichever is free first) or a machine's name.
+# default = "local"
+# true: Claude sessions may send jobs to other machines with --node.
+# agents = false
 
 [hook]
 # The Claude Code hook that redirects direct GPU launches to `gpushift submit`.

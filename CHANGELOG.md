@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Jobs on other machines. `gpushift serve --listen <address>` lets other machines
+  take jobs from this one and prints the `gpushift join` command for them;
+  `gpushift submit --node <name>` sends a job to one, `--node any` runs it here or
+  there, whichever is free first, and `gpushift nodes` shows the machines and
+  their jobs. A job handed over is an ordinary job in that machine's own queue:
+  it waits behind that machine's jobs, `gpushift free` there pauses it, and its
+  output, state and result come back, so `status`, `logs`, `wait` and `cancel`
+  work as before. It runs in the same folder there, with that machine's
+  environment. A job stays with the machine that took it: if either machine is
+  away, it carries on and reports afterwards, so nothing runs twice. Messages
+  are signed with a shared token but not encrypted. Agents cannot use `--node`
+  or run `serve`, `join` or `token` unless the user allows it.
+- `gpushift status --json` has `nodes` (the machines that joined) and
+  `elsewhere` (unfinished jobs on them or waiting for one); jobs have `node`
+  and `on_node`.
+- README: workflows to copy, and when to use task-spooler, Slurm or Ray instead.
+
 ## 0.1.18 (2026-11-27)
 
 - Dashboard: memory has its own card between CPU and storage, instead of

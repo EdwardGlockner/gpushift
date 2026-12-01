@@ -208,6 +208,20 @@ def is_free_or_resume(seg: str, env_vars: set[str]) -> bool:
     return env.get("GPUSHIFT_BY_USER") != "1" and "GPUSHIFT_BY_USER" not in env_vars
 
 
+def is_node_setup(seg: str, env_vars: set[str]) -> bool:
+    """`gpushift serve`, `join` or `token`: which machines share jobs, and the
+    token that lets them, are the user's to decide."""
+    t, env = strip_prefixes(tokens(seg))
+    if len(t) < 2 or re.sub(r"\.exe$", "", basename(t[0]).lower()) != "gpushift" or t[1] not in NODE_SETUP:
+        return False
+    if any(a in ("--help", "-h") for a in t[2:]):
+        return False
+    return env.get("GPUSHIFT_BY_USER") != "1" and "GPUSHIFT_BY_USER" not in env_vars
+
+
+NODE_SETUP = ("serve", "join", "token")
+
+
 def is_reorder(seg: str, env_vars: set[str]) -> bool:
     """A command that changes the queue order: `gpushift priority`, `gpushift swap`, or
     `submit`/`retry` with --priority (gpushift options only, not the job's own after `--`).
@@ -234,6 +248,8 @@ def check(command: str, allow: list[str] = (), deny: list[str] = ()) -> Verdict:
             )
         if is_reorder(seg, env_vars):
             return Verdict(True, "the queue order is changed only by the user", seg, "reorder")
+        if is_node_setup(seg, env_vars):
+            return Verdict(True, "which machines share jobs is decided only by the user", seg, "nodes")
     for pat in allow:
         if re.search(pat, command):
             return Verdict(False)
@@ -253,6 +269,11 @@ def message(v: Verdict) -> str:
             "Blocked by gpushift: `gpushift free` / `gpushift resume` pause or resume GPU work for every session on this machine, "
             "so only the user may run them. Do not retry. If you need the machine freed, ask the user to run "
             "/gpushift:free (or `gpushift free` in their terminal)."
+        )
+    if v.preset == "nodes":
+        return (
+            "Blocked by gpushift: `gpushift serve`, `gpushift join` and `gpushift token` decide which machines run "
+            "each other's jobs, so only the user may run them. Do not retry. `gpushift nodes` shows the machines."
         )
     if v.preset == "reorder":
         return (
