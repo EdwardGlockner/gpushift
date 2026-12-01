@@ -63,9 +63,15 @@ jobs (OOM, slowdowns, corrupt results), so don't do it.
     fine-tune measured before). Jobs with a known need can share a GPU instead of
     waiting for a whole one. gpushift also learns it from earlier runs of the same
     command, so don't guess wildly: an underestimate can make a job run out of memory.
-    Likewise **`--ram 12G`** for a job that needs a lot of RAM: a job only starts
-    when its RAM fits beside the running jobs (unknown jobs count as 2 GB until
-    gpushift has seen one run of them). A `--ram` above what the machine has for
+    **RAM: don't pass a round `--ram` out of habit.** A job only starts when its
+    RAM fits beside the running jobs, and RAM is usually what keeps the queue
+    waiting, so every GB you book too much holds another job back. Leave `--ram`
+    out when this exact command has run before: gpushift then books the peak it
+    measured. For a new command, take the measured peak of a similar earlier run
+    (`peak_ram_mb` in `gpushift show <id> --json`), add about a fifth, and pass
+    that (`--ram 4500M`), higher if this run loads a bigger model or more data.
+    Leave it out too for a small job you know nothing about: it counts as 2 GB.
+    A `--ram` above what the machine has for
     jobs is rejected at submit. If RAM keeps your job from starting, or it uses
     more than it was booked for while the machine runs low, you are told (as
     when a job ends); when RAM is about to run out, a resumable or
