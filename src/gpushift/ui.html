@@ -85,6 +85,8 @@ button.small { padding: 1px 8px; font-size: 12px; }
 .tl-bar.open { -webkit-mask-image: linear-gradient(to right, #000 75%, transparent); mask-image: linear-gradient(to right, #000 75%, transparent); }
 .tl-now { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--bad); }
 .tl-note { font-size: 12.5px; color: var(--muted); }
+ul.tl-note { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 3px; }
+ul.tl-note b { color: var(--ink); font-weight: 600; }
 .cmd .cwd { color: var(--ink); opacity: .75; }
 details.fold > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 6px; }
 details.fold > summary::-webkit-details-marker { display: none; }
@@ -99,6 +101,8 @@ details.fold[open] > summary { margin-bottom: 8px; }
 .badge.span { color: var(--muted); font-weight: 400; }
 .badge.stuck { color: var(--bad); cursor: help; }
 .stall { color: var(--bad); font-size: 12.5px; margin-top: 2px; }
+.badge.ram { color: var(--warn); cursor: help; margin-left: 4px; }
+.ramnote { color: var(--warn); font-size: 12.5px; margin-top: 2px; }
 .badge.ahead { color: var(--accent); font-weight: 400; margin-left: 4px; cursor: help; }
 .table { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
@@ -232,6 +236,10 @@ const cancelBtn = (j) => armed === j.id
   : `<button class="small danger" data-act="cancel" data-id="${j.id}" type="button">Cancel</button>`;
 const logBtn = (j) => `<button class="small" data-act="log" data-id="${j.id}" type="button">Log</button>`;
 
+// The daemon's last warning about a job's RAM ("it needs …"), as a sentence.
+const ramText = (j) => j.ram_note[0].toUpperCase() + j.ram_note.slice(1) + ".";
+const ramBadge = (j) => j.ram_note ? `<span class="badge ram" title="${esc(ramText(j))}">RAM</span>` : "";
+
 function jobCard(j) {
   const exp = j.expected_duration_s;
   const badges = [];
@@ -241,10 +249,11 @@ function jobCard(j) {
   if (j.stall) badges.push(`<span class="badge stuck" title="${esc(j.stall)}">looks stuck</span>`);
   const mem = j.vram_now_mb != null ? `${gb(j.vram_now_mb)} GB` : "";
   const stall = j.stall ? `<div class="stall">Looks stuck: ${esc(j.stall)}. Nothing is cancelled automatically.</div>` : "";
+  const ram = j.ram_note ? `<div class="ramnote">${esc(ramText(j))}</div>` : "";
   return `<div class="job" style="--c:${color(j)}">
     <div class="head"><div class="title"><b>${esc(j.tag || "job " + j.id)}</b><span class="muted">job ${j.id} · ${esc(who(j))}</span>${badges.join("")}</div>
       <div class="btns">${logBtn(j)}${cancelBtn(j)}</div></div>
-    <div class="muted">${runLine(j)}${mem ? " · " + mem : ""}</div>${stall}
+    <div class="muted">${runLine(j)}${mem ? " · " + mem : ""}</div>${stall}${ram}
     ${promptLine(j)}</div>`;
 }
 
@@ -424,7 +433,12 @@ function timelineView(s) {
           ? `${jobsTxt} can't be placed yet: they wait for job ${open.join(", ")}, which ${open.length === 1 ? "has" : "have"} no expected end (no estimate, or past it).`
           : `${jobsTxt} can't be placed yet: ${why[rest[0]] || "a job ahead of them has no time estimate"}.`);
     }
-    note = lines.join(" ");
+    // One line per reason, the jobs it is about in bold: "Job 12 can't start" | "it needs …".
+    note = lines.map((l) => {
+      const at = l.indexOf(": ");
+      return `<li><b>${esc(l.slice(0, at))}</b>${esc(l.slice(at))}</li>`;
+    }).join("");
+    return `<div class="tl">${axis}${rowHtml}<ul class="tl-note">${note}</ul></div>`;
   }
   return `<div class="tl">${axis}${rowHtml}${note ? `<div class="tl-note">${esc(note)}</div>` : ""}</div>`;
 }
@@ -477,7 +491,7 @@ function render(s) {
   $("queue").innerHTML = queue.length ? `<div class="table"><table><thead><tr><th></th><th>#</th><th>Job</th><th>Who</th><th>Preset</th>
     <th>Queued</th><th>Takes</th><th>Starts</th><th>Command</th><th></th></tr></thead><tbody>${queue.map((j) => `<tr draggable="true" data-id="${j.id}">
       <td class="gripcell"><button class="grip" data-grip="${j.id}" type="button" title="Drag to move it in the queue (or focus it and use the arrow keys)" aria-label="Move job ${j.id}">⠿</button></td>
-      <td>${j.turn}</td><td><span class="dot" style="--c:${color(j)}"></span><b>${esc(j.tag || "")}</b> <span class="muted">${j.id}${j.resume ? " · resumes" : ""}${j.waiting_for && j.waiting_for.length ? ` · after ${j.waiting_for.join(", ")}` : ""}</span></td>
+      <td>${j.turn}</td><td><span class="dot" style="--c:${color(j)}"></span><b>${esc(j.tag || "")}</b> <span class="muted">${j.id}${j.resume ? " · resumes" : ""}${j.waiting_for && j.waiting_for.length ? ` · after ${j.waiting_for.join(", ")}` : ""}</span>${ramBadge(j)}</td>
       <td>${esc(who(j))}</td><td>${esc(j.preset)}${j.only_gpus && j.only_gpus.length ? ` <span class="muted" title="submitted with --gpu: it only runs there">· GPU ${j.only_gpus.join(", ")}</span>` : ""}</td><td title="${esc(ago(j.submitted_at))}">${clock(j.submitted_at)}</td>
       <td>${takesCell(j)}</td>
       <td>${startsCell(j, queue, free)}</td>

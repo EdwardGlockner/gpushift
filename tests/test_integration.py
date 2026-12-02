@@ -736,6 +736,7 @@ def test_session_is_told_when_ram_keeps_its_job_from_starting(q, tmp_path):
     assert f"job {jid}" in toasts and "can't start" in toasts
     _fake_ram(q, tmp_path, 10000, 0)  # the other programs are gone
     q.wait_state(jid, "done", timeout=30)
+    assert q.job(jid)["ram_note"] is None  # it started: the warning is over
 
 
 def test_ram_running_out_requeues_the_newest_job_that_can_be_stopped_safely(q, tmp_path):

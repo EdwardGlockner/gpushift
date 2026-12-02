@@ -282,6 +282,25 @@ def test_a_job_goes_only_where_its_ram_fits(q):
     assert [s["origin_id"] for s in nodes.handle_sync(con, "rig", report(4))["assign"]] == [other]
 
 
+def test_a_job_without_ram_is_handed_over_by_what_its_earlier_runs_used(q):
+    con = q.con
+    queue_job(con, command="train", state="done", ended_at=time.time(), peak_ram_mb=10000)  # an earlier run
+    again = queue_job(con, command="train")
+    info = {"gpus": [{}, {}], "slots": 6, "ram_max_mb": 58000}
+
+    def sync(seq, **cap):
+        return nodes.handle_sync(con, "rig", dict(report(seq, **cap), info=info))["assign"]
+
+    assert sync(1, ram_free_mb=3000) == []  # it would count as 2 GB if nobody knew it
+    (spec,) = sync(2, ram_free_mb=20000)
+    assert spec["origin_id"] == again and spec["ram_mb"] == 11756  # the peak and the usual margin: booked so there
+    assert db.get_job(con, again)["ram_mb"] is None  # here it is still a job without --ram
+    # the margin never asks for more than that machine has for jobs
+    info["ram_max_mb"] = 10500
+    (spec,) = sync(3)  # the reply was lost: it is told again
+    assert spec["ram_mb"] == 10500
+
+
 def test_the_end_is_recorded_only_once_all_output_has_arrived(q):
     import base64
 

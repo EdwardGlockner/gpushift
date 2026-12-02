@@ -362,6 +362,11 @@ class Daemon:
             if (j["id"], "wait") in self.ram_told or (not big and now - since < RAM_WAIT_NOTIFY):
                 continue
             self.ram_warn(j, (j["id"], "wait"), notify.ram_wait_text(why, big, now - since), "can't start")
+        for jid in self.ram_wait.keys() - waits.keys():
+            if (jid, "wait") in self.ram_told:  # RAM no longer keeps it waiting: the warning is over
+                self.ram_told.discard((jid, "wait"))
+                with db.tx(self.con):
+                    db.update(self.con, jid, where_state="queued", ram_note=None)
         self.ram_wait = waits
 
     def check_ram_use(self, machine: scheduler.Machine) -> None:
@@ -450,7 +455,9 @@ class Daemon:
                     frozen_at=None,
                     paused_s=0.0,
                     evict_requested_at=None,
+                    ram_note=None,  # what RAM kept it waiting for is over
                 )
+                self.ram_told.discard((jid, "wait"))
         for jid, g in starts:
             try:
                 p = _proc.spawn_detached([_proc.console_python(), "-m", "gpushift.runner", str(jid)])

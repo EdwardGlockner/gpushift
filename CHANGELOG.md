@@ -34,8 +34,13 @@
 - A RAM need learned from earlier runs is never more than the machine has for
   jobs, so its safety margin can't keep a job that ran here before from starting.
 - Jobs are handed to another machine only when their RAM fits there; one
-  submitted for a machine that can never fit it fails with the reason.
+  submitted for a machine that can never fit it fails with the reason. A job
+  without `--ram` counts as what earlier runs of the same command used, and
+  is booked at that on the other machine.
 - `gpushift status --json`: jobs have `ram_note`, `ram` has `max_mb`.
+- Dashboard: a job with a RAM warning shows it (a line on a running job, a
+  `RAM` badge with the text on a queued one). The warning is dropped once the
+  job starts or RAM no longer keeps it waiting.
 - Fixed: a join token that began with `-` could not be passed to `gpushift join --token`.
 
 ## 0.1.18 (2026-11-27)

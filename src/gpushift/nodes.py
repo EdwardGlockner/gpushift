@@ -115,12 +115,21 @@ def normalize_url(url: str) -> str:
 # ---------------------------------------------------------------- the machine with the queue
 
 
-def _fits(j: dict, cap: dict) -> bool:
-    """Whether the reporting machine could start the job right now."""
+def _spec(con, j: dict, most: int | None) -> dict:
+    """What the machine is told about a job handed to it. Its RAM need is
+    --ram, or what earlier runs of the command used (at most ``most``, what
+    jobs can book there at all), so it is booked there at what it needs and
+    not as a job nobody knows."""
+    return {"origin_id": j["id"], **{k: j[k] for k in SPEC}, "ram_mb": control.ram_need(con, j, most)}
+
+
+def _fits(j: dict, cap: dict, ram_mb: int | None = None) -> bool:
+    """Whether the reporting machine could start the job right now.
+    ``ram_mb``: the RAM it needs (None: unknown)."""
     if j.get("vram_mb") and cap.get("vram_mb") and j["vram_mb"] > cap["vram_mb"]:
         return False
     # RAM its jobs may still book (a machine with an older gpushift doesn't say).
-    if cap.get("ram_free_mb") is not None and (j.get("ram_mb") or RAM_UNKNOWN_MB) > cap["ram_free_mb"]:
+    if cap.get("ram_free_mb") is not None and (ram_mb or RAM_UNKNOWN_MB) > cap["ram_free_mb"]:
         return False
     if j["preset"] in ("two", "exclusive"):  # all of that machine's GPUs: it must be empty
         return cap["active"] == 0 and cap["idle_gpus"] == cap["gpus"] and (cap["gpus"] > 0 or j["preset"] != "two")
@@ -193,27 +202,28 @@ def handle_sync(con, name: str, r: dict, now: float | None = None) -> dict:
                 if j["cancel_requested"]:
                     reply["cancel"].append(oid)
             db.update(con, oid, **fields)
+        most = (r.get("info") or {}).get("ram_max_mb")  # the most RAM a job can book there
         resent = False
         for j in db.on_node(con, name):
             if j["id"] not in reported:  # it never heard of the job (the reply was lost): tell it again
-                reply["assign"].append({"origin_id": j["id"], **{k: j[k] for k in SPEC}})
+                reply["assign"].append(_spec(con, j, most))
                 resent = True
         cap = r.get("capacity")
         waits = any(rj["state"] == "queued" for rj in reported.values())
         if cap and not resent and not waits and cap["mode"] == "normal" and cap["queued"] == 0:
             ready = db.unassigned(con, name)
             blocked = control.waiting_for(con, ready)
-            most = (r.get("info") or {}).get("ram_max_mb")  # the most RAM a job can book there
             for j in ready:
                 if j["node"] == name and most is not None and (j.get("ram_mb") or 0) > most:
                     # Submitted for that machine alone, which can never start it (its config changed since).
                     why = f"{name}: it needs {j['ram_mb'] / 1024:.1f} GB RAM (--ram), more than the {most / 1024:.1f} GB that machine has for jobs"
                     db.update(con, j["id"], where_state="queued", state="failed", ended_at=now, note=why)
                     continue
-                if j["id"] in blocked or not _fits(j, cap):
+                spec = _spec(con, j, most)
+                if j["id"] in blocked or not _fits(j, cap, spec["ram_mb"]):
                     continue
                 db.update(con, j["id"], where_state="queued", on_node=name, note=None)
-                reply["assign"].append({"origin_id": j["id"], **{k: j[k] for k in SPEC}})
+                reply["assign"].append(spec)
                 log.info("job %s handed to %s", j["id"], name)
                 break  # one at a time: its next report says what else fits
     return reply
