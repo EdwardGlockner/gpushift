@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.19 (2026-12-02)
 
 - Jobs on other machines. `gpushift serve --listen <address>` lets other machines
   take jobs from this one and prints the `gpushift join` command for them;
@@ -41,6 +41,8 @@
 - Dashboard: a job with a RAM warning shows it (a line on a running job, a
   `RAM` badge with the text on a queued one). The warning is dropped once the
   job starts or RAM no longer keeps it waiting.
+- Fixed: a command run at the moment the daemon first created its database
+  could fail with "database is locked".
 - Fixed: a join token that began with `-` could not be passed to `gpushift join --token`.
 
 ## 0.1.18 (2026-11-27)
