@@ -102,7 +102,16 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     con = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=30000")
-    con.execute("PRAGMA journal_mode=WAL")
+    for attempt in range(50):
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError:
+            # Two programs opening a new database at once: SQLite refuses the
+            # switch to WAL at once instead of waiting (busy_timeout doesn't apply).
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
     con.executescript(SCHEMA)
     migrate(con)
     return con
