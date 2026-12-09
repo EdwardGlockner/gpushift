@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.20 (2026-12-09)
 
 - A two-GPU job waiting for the shared GPU no longer gets passed forever by
   light jobs. The memory those light jobs held made the GPU look as if it would
