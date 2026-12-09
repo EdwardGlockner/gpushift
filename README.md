@@ -65,7 +65,7 @@ Pick how much of the machine a job needs:
 
 | Preset | For | Gets |
 |---|---|---|
-| `--light` | Small evals and inference | Shares one GPU with other light jobs |
+| `--light` | Small evals and inference | Shares one GPU with other light jobs, or takes an idle GPU when that one is busy |
 | `--one` (default) | Most jobs | One GPU |
 | `--two` | Multi-GPU training | All GPUs |
 | `--exclusive` | Benchmarks | The whole machine |

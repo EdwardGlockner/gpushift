@@ -7,7 +7,8 @@ Resource model
 * GPUs: a non-shared job claims its GPUs exclusively. ``--light`` jobs share
   the configured shared GPU with each other, but never with a non-shared job
   (so a light eval cannot OOM a training run). If a non-shared job holds the
-  shared GPU, light jobs use an idle GPU instead of waiting.
+  shared GPU, light jobs use an idle GPU instead of waiting; if light jobs
+  already share it, the next one takes an idle GPU if there is one.
 * ``--exclusive`` needs every slot, i.e. nothing else may run.
 * RAM (when the machine reports a budget): a job starts only if its expected
   peak RAM fits beside what running jobs have booked. Jobs with no known need
@@ -45,7 +46,7 @@ job starts much later than in queue order (see reorder()).
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 PRESETS = ("light", "one", "two", "exclusive", "cpu")
 
@@ -201,6 +202,20 @@ class Usage:
             if g is None:
                 return None
             if g in gpus and g not in self.heavy and g not in self.packed:
+                # Light jobs already share it: an idle GPU runs this one faster.
+                # (A GPU job waiting ahead holds this one back anyway, see plan().)
+                if self.light.get(g):
+                    idle = [
+                        h
+                        for h in gpus
+                        if h != g
+                        and h not in self.heavy
+                        and h not in self.packed
+                        and not self.light.get(h)
+                        and (m.mem_ok is None or h in m.mem_ok)
+                    ]
+                    if idle:
+                        return idle[:1]
                 return [g]
             # Shared GPU taken by a non-light job (or not one this job may use):
             # use another GPU that only light jobs are on, else an idle one.
@@ -296,11 +311,22 @@ def on_gpus(per_gpu: PerGpu | None, job_id: int, gpus: list[int], default: float
     return default
 
 
+def once_ended(machine: Machine, ends: list[tuple[Req, list[int], float | None]]) -> Machine:
+    """The machine as it will be when the jobs in ``ends`` are gone: their GPUs
+    count as having free memory. (mem_ok measures all memory in use, including
+    what those jobs hold; without this, a job waiting for a GPU that light jobs
+    fill would look as if it could never start, and hold nothing back.)"""
+    if machine.mem_ok is None:
+        return machine
+    return replace(machine, mem_ok=machine.mem_ok | {g for _, gpus, _ in ends for g in gpus})
+
+
 def reservation(req: Req, ends: list[tuple[Req, list[int], float | None]], machine: Machine) -> float:
     """Seconds from now until ``req`` could start, if the jobs in ``ends``
     (req, gpus, expected seconds left; None = unknown) end as expected and
     nothing else starts. math.inf when it depends on a job with no estimate."""
     order = sorted(ends, key=lambda e: math.inf if e[2] is None else e[2])
+    machine = once_ended(machine, ends)
     for k in range(len(order) + 1):
         u = Usage(machine)
         for r, g, _ in order[k:]:
@@ -330,6 +356,7 @@ def interferes(
         return True
     if len(ends) > INTERFERE_MAX_RUNNING:
         return True
+    machine = once_ended(machine, ends)
     for mask in range(1 << len(ends)):
         u = Usage(machine)
         for i, (r, g, _) in enumerate(ends):
@@ -361,12 +388,12 @@ def plan(
     (GPUs differ in speed)."""
     durations = durations or {}
     remaining = remaining or {}
-    idle = Usage(machine)  # the machine with no jobs on it
     u = Usage(machine)
     ends: list[tuple[Req, list[int], float | None]] = []
     for req, gpus in running:
         u.add(req, gpus)
         ends.append((req, gpus, remaining.get(req.id)))
+    idle = Usage(once_ended(machine, ends))  # the machine with no jobs on it
     starts: list[tuple[int, list[int]]] = []
     barrier_waiting = gpu_waiting = False
     deadline = math.inf  # held-back jobs must be done by then

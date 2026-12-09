@@ -83,7 +83,8 @@ def test_one_prefers_non_shared_gpu():
 
 
 def test_light_jobs_share_but_never_with_heavy():
-    assert plan([light(1), light(2)], [], M2) == [(1, [1]), (2, [1])]
+    # the first goes to the shared GPU, the next to the idle GPU, then they share
+    assert plan([light(1), light(2), light(3)], [], M2) == [(1, [1]), (2, [0]), (3, [1])]
     # heavy job on the shared GPU blocks light jobs
     assert plan([light(3)], [(one(1), [0]), (one(2), [1])], M2) == []
     # light jobs on GPU 1 keep a --one job off it
@@ -507,3 +508,13 @@ def test_a_job_pinned_to_a_gpu_gpushift_does_not_use_never_fits():
     m = Machine(gpus=[0, 1], shared_gpu=1, slots=4, capacity={0: 8000, 1: 6000})
     assert "on GPU 1" in never_fits(pin(sized(2, 7000), 1), m)
     assert never_fits(pin(sized(2, 7000), 0), m) is None
+
+
+def test_two_gpu_job_waiting_on_light_jobs_holds_back_more_light_jobs():
+    # GPU 1's memory is full of light jobs, so it fails the free-memory check;
+    # that must not make the two-GPU job look as if it could never start.
+    m = Machine([0, 1], 1, 6, mem_ok={0})
+    running = [(light(1), [1]), (light(2), [1])]
+    assert plan([two(3), light(4)], running, m, remaining={1: None, 2: None}) == []
+    # A light job that will be done before the two-GPU job could start may go.
+    assert plan([two(3), light(4)], running, m, durations={4: 60}, remaining={1: 600, 2: 900}) == [(4, [0])]
