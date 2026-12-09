@@ -115,12 +115,19 @@ td.actions { text-align: right; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--c); margin-right: 6px; }
 .empty { color: var(--muted); padding: 10px 2px; }
 #error { color: var(--bad); }
-.grip { border: 0; background: none; padding: 0 4px; color: var(--muted); cursor: grab; font-size: 15px; line-height: 1; }
-.grip:hover { color: var(--ink); }
+#error.action:not(:empty) { position: fixed; z-index: 2; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: calc(100vw - 48px);
+  padding: 8px 14px; border: 1px solid var(--bad); border-radius: 8px; background: var(--panel); }
+.grip { border: 0; background: none; padding: 0 4px; color: var(--muted); cursor: grab; font-size: 15px; line-height: 1; touch-action: none; }
+.totop { border: 0; background: none; padding: 0 4px; color: var(--muted); cursor: pointer; font-size: 15px; line-height: 1; }
+.totop:disabled { visibility: hidden; }
+.grip:hover, .totop:hover { color: var(--ink); }
 td.gripcell { width: 1%; padding-right: 0; }
-tr.dragging { opacity: .4; }
-tr.drop-before td { box-shadow: inset 0 2px 0 var(--accent); }
-tr.drop-after td { box-shadow: inset 0 -2px 0 var(--accent); }
+.reordering { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+.reordering .grip { cursor: grabbing; }
+.reordering #queue tbody tr { transition: transform .12s; }
+.reordering #queue tbody tr.dragging { position: relative; z-index: 1; transition: none; }
+tr.dragging td { background: var(--panel); box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+@media (prefers-reduced-motion: reduce) { .reordering #queue tbody tr { transition: none; } }
 button.armed { background: var(--bad); border-color: var(--bad); color: #fff; }
 .state.frozen { color: var(--frozen); }
 .state.evicting { color: var(--warn); }
@@ -460,7 +467,8 @@ function startsCell(j, queue, free) {
   if (free) return '<span class="muted">paused</span>';
   if (!j.est_start) return '<span class="muted">unknown</span>';
   const t = Date.parse(j.est_start);
-  const passed = queue.filter((o) => o.turn < j.turn && o.est_start && Date.parse(o.est_start) > t).map((o) => o.id);
+  // Right after a move the estimates are still those of the old order.
+  const passed = movesPending ? [] : queue.filter((o) => o.turn < j.turn && o.est_start && Date.parse(o.est_start) > t).map((o) => o.id);
   const r = j.est_start_range;
   const soon = (iso) => Date.parse(iso) <= Date.now() + 60e3;
   let when = soon(j.est_start) ? "now" : "~" + clock(j.est_start);
@@ -471,6 +479,7 @@ function startsCell(j, queue, free) {
 }
 
 function render(s) {
+  if (drag) return; // it would replace the row being dragged
   const free = s.mode !== "normal";
   const mode = $("mode");
   mode.className = "pill " + (free ? "free" : "normal");
@@ -489,10 +498,11 @@ function render(s) {
   $("system").innerHTML = cpuCard(s.cpu, s.running.filter((j) => !j.gpus.length), s.daemon.running) + memCard(s.cpu, s.daemon.running) + storageCard(s.cpu, s.daemon.running);
 
   $("qhead").textContent = `Queue (${s.queue.length} waiting)`;
-  const queue = [...s.queue].sort((a, b) => a.turn - b.turn);
+  const queue = byTurn(s.queue);
+  const focused = document.activeElement?.dataset.grip; // redrawing the table would lose it
   $("queue").innerHTML = queue.length ? `<div class="table"><table><thead><tr><th></th><th>#</th><th>Job</th><th>Who</th><th>Preset</th>
-    <th>Queued</th><th>Takes</th><th>Starts</th><th>Command</th><th></th></tr></thead><tbody>${queue.map((j) => `<tr draggable="true" data-id="${j.id}">
-      <td class="gripcell"><button class="grip" data-grip="${j.id}" type="button" title="Drag to move it in the queue (or focus it and use the arrow keys)" aria-label="Move job ${j.id}">⠿</button></td>
+    <th>Queued</th><th>Takes</th><th>Starts</th><th>Command</th><th></th></tr></thead><tbody>${queue.map((j, n) => `<tr data-id="${j.id}">
+      <td class="gripcell"><button class="grip" data-grip="${j.id}" type="button" title="Drag to move it in the queue (or focus it and use the arrow keys, Home and End)" aria-label="Move job ${j.id}">⠿</button><button class="totop" data-act="top" data-id="${j.id}" type="button" title="Move it to the top of the queue" aria-label="Move job ${j.id} to the top"${n ? "" : " disabled"}>⤒</button></td>
       <td>${j.turn}</td><td><span class="dot" style="--c:${color(j)}"></span><b>${esc(j.tag || "")}</b> <span class="muted">${j.id}${j.resume ? " · resumes" : ""}${j.waiting_for && j.waiting_for.length ? ` · after ${j.waiting_for.join(", ")}` : ""}</span>${ramBadge(j)}</td>
       <td>${esc(who(j))}</td><td>${esc(j.preset)}${j.only_gpus && j.only_gpus.length ? ` <span class="muted" title="submitted with --gpu: it only runs there">· GPU ${j.only_gpus.join(", ")}</span>` : ""}</td><td title="${esc(ago(j.submitted_at))}">${clock(j.submitted_at)}</td>
       <td>${takesCell(j)}</td>
@@ -500,7 +510,7 @@ function render(s) {
       <td class="cmd" title="${esc(j.command)}">${esc(j.command)}</td>
       <td class="actions">${cancelBtn(j)}</td></tr>`).join("")}</tbody></table></div>`
     : '<div class="empty">Nothing waiting.</div>';
-  if (focusGrip != null) { document.querySelector(`[data-grip="${focusGrip}"]`)?.focus(); focusGrip = null; }
+  if (focused) document.querySelector(`[data-grip="${focused}"]`)?.focus({ preventScroll: true });
 
   $("recenthead").textContent = `Recently ended (${s.recent.length})`;
   $("recent").innerHTML = s.recent.length ? `<div class="table"><table><thead><tr><th>Job</th><th>Who</th><th>Result</th><th>Ran for</th><th>Ended</th><th>Details</th><th></th></tr></thead>
@@ -513,10 +523,12 @@ function render(s) {
 let last = null, actionErrorUntil = 0;
 const showError = (msg, forAction) => {
   $("error").textContent = msg;
+  $("error").classList.toggle("action", !!forAction);
   if (forAction) actionErrorUntil = Date.now() + 8000;
 };
 
 async function refresh() {
+  const asked = moveCount;
   let s;
   try {
     const r = await fetch("/api/status", { cache: "no-store" });
@@ -527,17 +539,18 @@ async function refresh() {
     return;
   }
   if (Date.now() > actionErrorUntil) $("error").textContent = "";
-  last = s;
   sample(s);
-  if (!drag) render(s);
+  if (movesPending || asked !== moveCount) return; // from before a move: it has the old order
+  last = s;
+  render(s);
 }
 
-async function post(path, body) {
+async function send(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "X-Gpushift": "1", "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }).catch(() => null);
   const res = r ? await r.json().catch(() => ({})) : { error: "can't reach the gpushift daemon" };
   if (!res.ok) showError(res.error || "action failed", true);
-  refresh();
 }
+const post = (path, body) => send(path, body).then(refresh);
 
 // Log viewer: follows the end of the log while it is open, unless you scroll up.
 let logId = null, logTimer = null;
@@ -576,6 +589,7 @@ document.addEventListener("click", (e) => {
   if (!b) return;
   const id = Number(b.dataset.id), act = b.dataset.act;
   if (act === "log") return openLog(id);
+  if (act === "top") return moveTo(id, byTurn(last.queue)[0].id);
   if (act === "cancel" && armed !== id) {
     armed = id;
     clearTimeout(armTimer);
@@ -599,67 +613,108 @@ $("recentbox").addEventListener("toggle", () => {
   try { localStorage.setItem("gpushift.recentOpen", $("recentbox").open ? "1" : "0"); } catch {}
 });
 
-// Reordering the queue: drag a row by its handle, or focus the handle and press the arrow keys.
-let drag = null, gripDown = false, focusGrip = null;
+// Reordering the queue: drag a row by its handle, press its ⤒ button, or focus the handle
+// and use the arrow keys, Home and End. The page shows the new order at once; status answers
+// asked for before the daemon has made the move still have the old order and are ignored.
+let drag = null, moves = Promise.resolve(), movesPending = 0, moveCount = 0;
+const byTurn = (queue) => [...queue].sort((a, b) => a.turn - b.turn);
 const rowOf = (el) => el && el.closest("#queue tr[data-id]");
-const clearDrop = () => document.querySelectorAll(".drop-before, .drop-after").forEach((r) => r.classList.remove("drop-before", "drop-after"));
-const moveTo = (id, before) => post(`/api/move/${id}`, { before });
 
-$("queue").addEventListener("pointerdown", (e) => { gripDown = !!e.target.closest(".grip"); });
-$("queue").addEventListener("dragstart", (e) => {
-  const tr = rowOf(e.target);
-  if (!gripDown || !tr) { e.preventDefault(); return; }
-  drag = Number(tr.dataset.id);
-  e.dataTransfer.effectAllowed = "move";
-  e.dataTransfer.setData("text/plain", String(drag));
+function moveTo(id, before) {
+  const queue = byTurn(last.queue), from = queue.findIndex((j) => j.id === id);
+  if (from >= 0) {
+    const [job] = queue.splice(from, 1);
+    const at = before == null ? -1 : queue.findIndex((j) => j.id === before);
+    queue.splice(at < 0 ? queue.length : at, 0, job);
+    queue.forEach((j, n) => { j.turn = n + 1; });
+  }
+  movesPending++;
+  moveCount++;
+  render(last);
+  // One at a time: each move is relative to the order the one before it left.
+  moves = moves.then(() => send(`/api/move/${id}`, { before })).then(() => {
+    movesPending--;
+    moveCount++;
+    if (!movesPending) refresh();
+  });
+}
+
+const EDGE = 90; // px from the top or bottom of the window where dragging scrolls the page
+const SCROLL = 2200; // px per second right at the edge
+
+$("queue").addEventListener("pointerdown", (e) => {
+  const grip = e.target.closest(".grip"), tr = rowOf(e.target);
+  if (!grip || !tr || e.button !== 0 || drag) return;
+  const rows = [...tr.parentNode.children], from = rows.indexOf(tr);
+  const box = rows.map((r) => { const b = r.getBoundingClientRect(); return { top: b.top + scrollY, h: b.height }; });
+  drag = { id: Number(tr.dataset.id), pointer: e.pointerId, tr, rows, box, from, to: from,
+    y0: e.clientY, y: e.clientY, grab: e.clientY + scrollY - box[from].top, time: performance.now() };
+  grip.setPointerCapture(e.pointerId);
   tr.classList.add("dragging");
+  document.body.classList.add("reordering");
+  requestAnimationFrame(dragFrame);
 });
-$("queue").addEventListener("dragover", (e) => {
-  const tr = rowOf(e.target);
-  if (drag == null || !tr) return;
-  e.preventDefault();
-  const r = tr.getBoundingClientRect(), above = e.clientY < r.top + r.height / 2;
-  clearDrop();
-  if (Number(tr.dataset.id) !== drag) tr.classList.add(above ? "drop-before" : "drop-after");
-});
-$("queue").addEventListener("drop", (e) => {
-  const tr = rowOf(e.target);
-  if (drag == null || !tr) return;
-  e.preventDefault();
-  const above = tr.classList.contains("drop-before"), below = tr.classList.contains("drop-after");
-  clearDrop();
-  if (!above && !below) return;
-  const ref = above ? tr : tr.nextElementSibling;
-  const before = ref ? Number(ref.dataset.id) : null;
-  const moving = document.querySelector(`#queue tr[data-id="${drag}"]`);
-  if (before === drag || (moving && moving.nextElementSibling === ref)) return; // dropped where it already is
-  tr.parentNode.insertBefore(moving, ref); // show it right away; the next refresh confirms
-  moveTo(drag, before);
-});
-$("queue").addEventListener("dragend", () => {
-  document.querySelectorAll("tr.dragging").forEach((r) => r.classList.remove("dragging"));
-  clearDrop();
+
+function dragFrame(time) {
+  if (!drag) return;
+  const d = drag, lastBox = d.box[d.box.length - 1];
+  const top = d.box[0].top, bottom = lastBox.top + lastBox.h, dt = Math.min(50, Math.max(0, time - d.time)) / 1000;
+  d.time = time;
+  // Near an edge, scroll until that end of the queue is in view. Only towards where the
+  // pointer went, so picking up a row that is already at the edge doesn't scroll.
+  const speed = (depth) => Math.max(1, SCROLL * Math.min(1, depth / EDGE) ** 2 * dt);
+  const up = EDGE - d.y, down = d.y - (innerHeight - EDGE);
+  if (up > 0 && d.y < d.y0 && top - scrollY < EDGE) scrollBy(0, -speed(up));
+  else if (down > 0 && d.y > d.y0 && bottom - scrollY > innerHeight - EDGE) scrollBy(0, speed(down));
+  placeRows(d);
+  requestAnimationFrame(dragFrame);
+}
+
+// The dragged row follows the pointer; the rows it passed make room.
+function placeRows(d) {
+  const own = d.box[d.from], lastBox = d.box[d.box.length - 1];
+  const at = Math.min(Math.max(d.y + scrollY - d.grab, d.box[0].top), lastBox.top + lastBox.h - own.h);
+  d.tr.style.transform = `translateY(${at - own.top}px)`;
+  let to = d.from;
+  while (to > 0 && at < d.box[to - 1].top + d.box[to - 1].h / 2) to--;
+  while (to < d.rows.length - 1 && at + own.h > d.box[to + 1].top + d.box[to + 1].h / 2) to++;
+  if (to === d.to) return;
+  d.to = to;
+  d.rows.forEach((r, n) => {
+    if (n === d.from) return;
+    const shift = n >= to && n < d.from ? own.h : n > d.from && n <= to ? -own.h : 0;
+    r.style.transform = shift ? `translateY(${shift}px)` : "";
+  });
+}
+
+function endDrag(drop) {
+  if (!drag) return;
+  const d = drag;
+  if (drop) placeRows(d);
   drag = null;
-  gripDown = false;
-  if (last) render(last);
-});
+  document.body.classList.remove("reordering");
+  if (!drop || d.to === d.from) return render(last);
+  // Put it before the next row that is still waiting: one may have started during the drag.
+  const waiting = new Set(last.queue.map((j) => j.id));
+  const rest = d.rows.filter((r) => r !== d.tr).map((r) => Number(r.dataset.id));
+  moveTo(d.id, rest.slice(d.to).find((id) => waiting.has(id)) ?? null);
+}
+const ours = (e) => drag && e.pointerId === drag.pointer;
+$("queue").addEventListener("pointermove", (e) => { if (ours(e)) drag.y = e.clientY; });
+$("queue").addEventListener("pointerup", (e) => { if (ours(e)) { drag.y = e.clientY; endDrag(true); } });
+$("queue").addEventListener("pointercancel", (e) => { if (ours(e)) endDrag(false); });
+$("queue").addEventListener("lostpointercapture", (e) => { if (ours(e)) endDrag(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") endDrag(false); });
+
 $("queue").addEventListener("keydown", (e) => {
   const g = e.target.closest(".grip");
-  if (!g || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+  if (!g || drag || !["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) return;
   e.preventDefault();
-  const tr = rowOf(g), id = Number(g.dataset.grip);
-  if (e.key === "ArrowUp") {
-    const prev = tr.previousElementSibling;
-    if (!prev) return;
-    focusGrip = id;
-    moveTo(id, Number(prev.dataset.id));
-  } else {
-    const next = tr.nextElementSibling;
-    if (!next) return;
-    const after = next.nextElementSibling;
-    focusGrip = id;
-    moveTo(id, after ? Number(after.dataset.id) : null);
-  }
+  const id = Number(g.dataset.grip), ids = byTurn(last.queue).map((j) => j.id), at = ids.indexOf(id);
+  const to = { ArrowUp: at - 1, ArrowDown: at + 1, Home: 0, End: ids.length - 1 }[e.key];
+  if (at < 0 || to === at || to < 0 || to >= ids.length) return;
+  moveTo(id, (to < at ? ids[to] : ids[to + 1]) ?? null);
+  document.querySelector(`[data-grip="${id}"]`)?.scrollIntoView({ block: "nearest" });
 });
 
 // Poll every 2 s while the tab is visible; catch up at once when it comes back.
