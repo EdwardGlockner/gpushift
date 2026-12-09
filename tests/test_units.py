@@ -308,12 +308,15 @@ def test_old_database_gets_new_columns(tmp_path):
 
     f = tmp_path / "old.db"
     old = sqlite3.connect(f)
-    old.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, state TEXT NOT NULL)")
+    old.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, state TEXT NOT NULL, ended_at REAL)")
     old.execute("INSERT INTO jobs (id, state) VALUES (1, 'queued')")
     old.commit()
     old.close()
     con = db.connect(f)
     assert con.execute("SELECT restartable FROM jobs WHERE id=1").fetchone()[0] == 0
+    # What every status asks once per job is answered from an index alone.
+    plan = con.execute("EXPLAIN QUERY PLAN SELECT COUNT(*), MAX(ended_at) FROM jobs WHERE state='done'").fetchone()
+    assert "COVERING INDEX jobs_state_ended" in plan["detail"]
 
 
 def _queue_db(tmp_path, jobs):

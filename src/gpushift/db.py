@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     origin_acked INTEGER NOT NULL DEFAULT 0  -- ... which has recorded how it ended
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+-- control._learned counts the finished jobs for every job a status lists.
+CREATE INDEX IF NOT EXISTS jobs_state_ended ON jobs(state, ended_at);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 -- The Claude Code process each session runs in. /clear starts a new session
 -- in the same process, which is how its jobs find their way to the new one.
