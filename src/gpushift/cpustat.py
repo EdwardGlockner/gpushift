@@ -171,7 +171,10 @@ class CpuTemp:
         try:
             out = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_TEMP],
-                capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=NO_WINDOW,
             ).stdout
             rows = []
             for line in out.splitlines():
