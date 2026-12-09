@@ -1,4 +1,5 @@
-"""CPU, memory and storage readings for the dashboard: load per core, RAM,
+"""CPU, memory and storage readings for the dashboard: load per core, CPU
+temperature (see CpuTemp), RAM,
 the programs using the most CPU and the most RAM, and each drive's space and
 disk traffic. The daemon samples every few seconds; a sample covers the time
 since the previous one.
@@ -31,6 +32,7 @@ class Sampler:
         psutil.cpu_percent(percpu=True)  # start the first interval
         self._per_process()
         self.io_last = self._io()
+        self.temp = CpuTemp()
 
     def sample(self, job_of: dict[int, int] | None = None) -> dict:
         """job_of: pid -> gpushift job id, to label job processes."""
@@ -53,6 +55,7 @@ class Sampler:
         return {
             "at": time.time(),
             "load_pct": round(sum(cores) / n, 1),
+            "temp_c": self.temp.read(),
             "cores_pct": cores,
             "mem_used_mb": (vm.total - vm.available) // 2**20,
             "mem_total_mb": vm.total // 2**20,
@@ -100,6 +103,90 @@ class Sampler:
                 out.append((p.pid, (p.info["name"] or "?").removesuffix(".exe"), pct, _private(p.info["memory_info"])))
         self.procs = seen
         return out
+
+
+CPU_TEMP_NAMES = ("CPU Package", "Core (Tctl/Tdie)", "Core (Tdie)", "Core (Tctl)", "Tctl", "Tdie", "Package id 0")
+TEMP_EVERY = 10.0  # seconds between Windows readings (each starts a PowerShell)
+TEMP_RETRY = 60.0  # ... and while no monitor answers
+
+_PS_TEMP = (
+    "foreach ($ns in 'root/LibreHardwareMonitor','root/OpenHardwareMonitor') { try { "
+    "Get-CimInstance -Namespace $ns -ClassName Sensor -Filter \"SensorType='Temperature'\" -ErrorAction Stop "
+    "| ForEach-Object { '{0}|{1}|{2}' -f $_.Identifier, $_.Name, $_.Value }; break } catch {} }"
+)
+
+
+def pick_cpu_temp(sensors: list[tuple[str, str, float]]) -> float | None:
+    """The CPU temperature from (source, name, °C) readings: the package (Intel)
+    or Tctl/Tdie (AMD) sensor, else the hottest CPU sensor. Sources are hardware
+    monitor identifiers such as /amdcpu/0/temperature/2, or Linux hwmon chips
+    such as k10temp."""
+    cpu = [
+        (name, t)
+        for src, name, t in sensors
+        if t is not None
+        and 0 < t < 150
+        and ("cpu/" in src.lower() or src in ("k10temp", "coretemp", "zenpower", "cpu_thermal"))
+    ]
+    for want in CPU_TEMP_NAMES:
+        for name, t in cpu:
+            if name == want:
+                return round(t, 1)
+    return round(max(t for _, t in cpu), 1) if cpu else None
+
+
+class CpuTemp:
+    """CPU temperature in °C, or None when the machine doesn't report one.
+
+    Linux and others: psutil's hwmon sensors. Windows has no sensor API without
+    a kernel driver; LibreHardwareMonitor (or OpenHardwareMonitor) has one and,
+    while it runs, publishes its sensors over WMI. Querying WMI takes a
+    PowerShell, so a background thread reads it now and then."""
+
+    def __init__(self):
+        self.value: float | None = None
+        self._next = 0.0
+        self._busy = False
+
+    def read(self) -> float | None:
+        if os.name != "nt":
+            try:
+                found = psutil.sensors_temperatures()
+            except (AttributeError, OSError):
+                return None
+            return pick_cpu_temp([(chip, s.label, s.current) for chip, rows in found.items() for s in rows])
+        now = time.monotonic()
+        if not self._busy and now >= self._next:
+            import threading
+
+            self._busy = True
+            threading.Thread(target=self._read_windows, daemon=True).start()
+        return self.value
+
+    def _read_windows(self) -> None:
+        import subprocess
+
+        from ._proc import NO_WINDOW
+
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_TEMP],
+                capture_output=True, text=True, timeout=20, creationflags=NO_WINDOW,
+            ).stdout
+            rows = []
+            for line in out.splitlines():
+                src, _, rest = line.partition("|")
+                name, _, val = rest.rpartition("|")
+                try:
+                    rows.append((src, name, float(val.replace(",", "."))))
+                except ValueError:
+                    pass
+            self.value = pick_cpu_temp(rows)
+        except (OSError, subprocess.SubprocessError):
+            self.value = None
+        finally:
+            self._next = time.monotonic() + (TEMP_EVERY if self.value is not None else TEMP_RETRY)
+            self._busy = False
 
 
 def _private(mi) -> float:

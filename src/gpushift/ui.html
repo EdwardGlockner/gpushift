@@ -296,6 +296,8 @@ function cpuCard(c, jobs, daemonUp) {
       ${busy ? '<span style="color:var(--bad)">busy: programs may be slowed down</span>' : ""}</div>
     <div class="sys-col">
     <div class="stat"><span class="k">Load, last 5 minutes</span><span class="v" ${busy ? 'style="color:var(--bad)"' : ""}>${val(c.load_pct, "%")}</span>${spark(history.cpu || [])}</div>
+    ${c.temp_c != null ? `<div class="stat"><span class="k">Temperature</span><span class="v" ${c.temp_c >= 90 ? 'style="color:var(--bad)"' : ""}>${val(c.temp_c, "°C")}</span></div>`
+      : `<div class="stat"><span class="k">Temperature</span><span class="muted" title="This machine reports no CPU temperature. On Windows it needs a hardware monitor: run LibreHardwareMonitor and gpushift reads it from there. On Linux it comes from the kernel's sensors (lm-sensors).">not reported</span></div>`}
     <div class="stat"><span class="k">Per core</span><div class="cores">${c.cores_pct.map((p) =>
       `<div class="bar" title="${Math.round(p)}%"><span style="height:${p}%;background:${loadColor(p)}"></span></div>`).join("")}</div></div>
     <div class="stat"><span class="k">Busiest programs (share of the whole CPU)</span><div class="top5">${c.top.map((t) =>

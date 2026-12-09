@@ -643,3 +643,16 @@ def test_desktop_notification_drops_null_characters(tmp_path, monkeypatch):
     monkeypatch.setenv("GPUSHIFT_NOTIFY_LOG", str(out))
     notify.desktop("job 1 failed", "exit code 1 after 1s: \x00")
     assert out.read_text(encoding="utf-8") == "job 1 failed | exit code 1 after 1s: \n"
+
+
+def test_cpu_temperature_prefers_the_package_sensor():
+    from gpushift.cpustat import pick_cpu_temp
+
+    lhm = [
+        ("/amdcpu/0/temperature/3", "CCD1 (Tdie)", 58.0),
+        ("/amdcpu/0/temperature/2", "Core (Tctl/Tdie)", 61.25),
+        ("/nvidiagpu/0/temperature/0", "GPU Core", 80.0),
+    ]
+    assert pick_cpu_temp(lhm) == 61.2
+    assert pick_cpu_temp([("coretemp", "Core 0", 50.0), ("coretemp", "Core 1", 55.0)]) == 55.0
+    assert pick_cpu_temp([("nvme", "Composite", 40.0), ("acpitz", "", 27.8)]) is None
