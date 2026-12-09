@@ -626,3 +626,20 @@ def test_claude_process_is_recognised():
     assert _proc._is_claude(P("node", ["node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"]))
     assert not _proc._is_claude(P("node", ["node", "server.js", "--dir", "claude-code"]))
     assert not _proc._is_claude(P("bash.exe")) and not _proc._is_claude(P("Code.exe"))
+
+
+def test_failure_note_reads_utf16_output(tmp_path):
+    from gpushift import runner
+
+    log = tmp_path / "out.log"
+    log.write_bytes("Docker is not running\r\n".encode("utf-16-le"))
+    assert runner.failure_note(log, 1, 3) == "exit code 1 after 3s: Docker is not running"
+
+
+def test_desktop_notification_drops_null_characters(tmp_path, monkeypatch):
+    from gpushift import notify
+
+    out = tmp_path / "toasts.txt"
+    monkeypatch.setenv("GPUSHIFT_NOTIFY_LOG", str(out))
+    notify.desktop("job 1 failed", "exit code 1 after 1s: \x00")
+    assert out.read_text(encoding="utf-8") == "job 1 failed | exit code 1 after 1s: \n"

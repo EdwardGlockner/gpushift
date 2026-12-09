@@ -55,7 +55,9 @@ def failure_note(log, rc: int, seconds: float) -> str:
         with open(log, "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 4096))
-            lines = [ln.strip() for ln in f.read().decode(errors="replace").splitlines()]
+            # Drop null bytes: UTF-16 output (PowerShell, some Windows tools)
+            # would otherwise end in a "\x00" line that no process can be handed.
+            lines = [ln.strip() for ln in f.read().replace(b"\0", b"").decode(errors="replace").splitlines()]
         last = next((ln for ln in reversed(lines) if ln and not ln.startswith("=== ")), "")
     except OSError:
         pass

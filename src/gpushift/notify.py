@@ -28,6 +28,7 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
 def desktop(title: str, body: str) -> None:
     """Show a desktop notification. Never raises."""
     log = os.environ.get("GPUSHIFT_NOTIFY_LOG")
+    title, body = title.replace("\0", ""), body.replace("\0", "")  # not allowed in args or env
     try:
         if log:
             with open(log, "a", encoding="utf-8") as f:
@@ -41,7 +42,7 @@ def desktop(title: str, body: str) -> None:
             spawn_detached(["osascript", "-e", script, title, body])
         elif shutil.which("notify-send"):
             subprocess.Popen(["notify-send", "--app-name=gpushift", title, body], creationflags=NO_WINDOW)
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
