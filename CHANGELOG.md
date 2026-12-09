@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- A two-GPU job waiting for the shared GPU no longer gets passed forever by
+  light jobs. The memory those light jobs held made the GPU look as if it would
+  never be free, so the waiting job held nothing back.
+- Light jobs spread out: when light jobs already share the shared GPU, the next
+  one takes an idle GPU if there is one.
+- A failed job whose output ends in a null byte (UTF-16 output, e.g. from
+  PowerShell) no longer crashes the daemon's every tick, which stopped desktop
+  notifications and flooded the log. Its failure note now reads the text.
+- The dashboard's CPU card shows the CPU temperature: from the kernel's sensors
+  on Linux, and on Windows from LibreHardwareMonitor while it runs.
+
 ## 0.1.19 (2026-12-02)
 
 - Jobs on other machines. `gpushift serve --listen <address>` lets other machines
