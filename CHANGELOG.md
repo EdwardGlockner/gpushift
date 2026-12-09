@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.21 (2026-12-10)
+
+- Dashboard: moving jobs in the queue is smooth. The new order shows at once
+  instead of jumping back until the next refresh, and dragging near the top or
+  bottom of the window scrolls the page. The ⤒ button next to the handle moves a
+  job to the top, and Home and End work next to the arrow keys. Why a move was
+  refused now shows at the bottom of the window, also when the page is scrolled
+  down.
+- An open dashboard costs the daemon far less CPU when there are many jobs: the
+  check for new finished jobs, made once per listed job, uses an index.
+
 ## 0.1.20 (2026-12-09)
 
 - A two-GPU job waiting for the shared GPU no longer gets passed forever by
