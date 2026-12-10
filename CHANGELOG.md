@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.22 (2026-12-10)
+
+- Long or heavy CPU work belongs in the queue too. The skill now tells agents to
+  submit anything over ~15 minutes or ~4 GB RAM with `--cpu`, and the hook no
+  longer suggests `# no-queue` for every command without a GPU.
+- Heavy work a Claude session runs outside the queue is reported once to that
+  session and as a desktop notification, and listed in `gpushift status`
+  (`outside` in `--json`). Nothing is stopped.
+- Moving a job to the top when it waits for another queued job (`--after`) puts
+  it right behind that job instead of refusing.
+
 ## 0.1.21 (2026-12-10)
 
 - Dashboard: moving jobs in the queue is smooth. The new order shows at once
