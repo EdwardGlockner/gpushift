@@ -39,6 +39,8 @@ class Config:
     ram_aware: bool = True  # jobs only start if their expected peak RAM fits
     ram_reserve_perc: int = 10  # % of RAM jobs never book, kept free as headroom
     ram_low_perc: int = 5  # with less than this % of RAM left, a job using more than booked is requeued; 0 = never
+    cpu_low_priority: bool = True  # jobs run below normal priority, so other programs get the CPU first
+    cpu_reserve: int = field(default_factory=lambda: default_cpu_reserve())  # logical CPUs jobs never use
     reorder_slack: int = 3600  # seconds a job may be passed to cut total waiting; 0 = off
     free_mode_default: str = "full"  # full | soft
     evict_timeout: int = 300  # seconds a resumable job gets to checkpoint before it is frozen
@@ -59,6 +61,12 @@ def default_slots(n_gpus: int) -> int:
     if n_gpus:
         return 3 * n_gpus
     return max(1, (os.cpu_count() or 2) // 2)
+
+
+def default_cpu_reserve() -> int:
+    """A sixth of the logical CPUs (2 of 12), none on machines with under 4."""
+    n = os.cpu_count() or 1
+    return max(1, n // 6) if n >= 4 else 0
 
 
 def read_raw() -> dict:
@@ -120,6 +128,13 @@ def load(detected: list[gpus_mod.GPU] | None = None) -> Config:
     if not isinstance(ram_low, int) or not 0 <= ram_low <= 50:
         raise ConfigError("ram_low_perc must be an integer between 0 and 50 (0: never stop a job for RAM)")
 
+    n_cpus = os.cpu_count() or 1
+    cpu_reserve = raw.get("cpu_reserve", default_cpu_reserve())
+    if not isinstance(cpu_reserve, int) or not 0 <= cpu_reserve < n_cpus:
+        raise ConfigError(
+            f"cpu_reserve must be an integer between 0 and {n_cpus - 1} (this machine has {n_cpus} logical CPUs)"
+        )
+
     reorder_slack = raw.get("reorder_slack", 3600)
     if not isinstance(reorder_slack, int) or reorder_slack < 0:
         raise ConfigError("reorder_slack must be a whole number of seconds >= 0 (0 turns reordering off)")
@@ -157,6 +172,8 @@ def load(detected: list[gpus_mod.GPU] | None = None) -> Config:
         ram_aware=bool(raw.get("ram_aware", True)),
         ram_reserve_perc=reserve,
         ram_low_perc=ram_low,
+        cpu_low_priority=bool(raw.get("cpu_low_priority", True)),
+        cpu_reserve=cpu_reserve,
         reorder_slack=reorder_slack,
         free_mode_default=mode,
         evict_timeout=evict_timeout,
@@ -231,6 +248,14 @@ def template(detected: list[gpus_mod.GPU]) -> str:
 # stopped and put back at the front of the queue, booked at what it really
 # used. Other jobs are never stopped. 0: never stop a job for RAM.
 # ram_low_perc = 5
+
+# true: jobs run below normal CPU priority, so the desktop and other programs
+# get the CPU first. Jobs still use all the CPU time nobody else wants.
+# cpu_low_priority = true
+
+# Logical CPUs that jobs never use, kept free so the machine stays responsive.
+# Default: a sixth of them. 0: jobs may use every CPU.
+# cpu_reserve = {default_cpu_reserve()}
 
 # A job may run ahead of its turn when that cuts the total waiting, e.g. a
 # short whole-machine job before a long one-GPU job. No job is pushed back by

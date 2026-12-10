@@ -157,6 +157,7 @@ class Daemon:
         self.snap: _proc.Snapshot | None = None  # process tree, taken once per poll
         self.job_pids: dict[int, set[int]] = {}  # job id -> its processes (runner and job), per poll
         self.cpu_seen: dict[int, tuple[float, float]] = {}  # job id -> (when, CPU seconds its processes had used)
+        self.cpu_limited: dict[int, tuple] = {}  # job id -> the (priority, reserve) limits its processes got
         self.outside = outside.Scanner()  # heavy work agents run without the queue
         self.last_outside = 0.0
         self.listener = nodes.Listener()  # for machines that joined this one (`gpushift serve`)
@@ -193,6 +194,7 @@ class Daemon:
         except gpus.GPUQueryError as e:
             log.warning("%s", e)
         self.read_job_processes()
+        self.limit_cpu()
         self.measure_ram()
         self.check_ram()
         self.procs = gpus.per_process(set().union(*self.job_pids.values()))
@@ -218,6 +220,16 @@ class Daemon:
                 if _proc.get_proc(pid, ctime) is not None:
                     pids.update(self.snap.tree(pid))
             self.job_pids[j["id"]] = pids
+
+    def limit_cpu(self) -> None:
+        """Runners limit their own job's CPU use; this covers jobs that started
+        before an update or a config change."""
+        limits = (self.cfg.cpu_low_priority, self.cfg.cpu_reserve)
+        for jid, pids in self.job_pids.items():
+            if pids and self.cpu_limited.get(jid) != limits:
+                _proc.limit_cpu(pids, *limits)
+                self.cpu_limited[jid] = limits
+        self.cpu_limited = {k: v for k, v in self.cpu_limited.items() if k in self.job_pids}
 
     def poll_cpu(self) -> None:
         """CPU, memory and disk readings. Only the dashboard shows them, so they

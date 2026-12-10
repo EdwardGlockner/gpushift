@@ -222,6 +222,42 @@ def tree_cpu_seconds(pids) -> float:
     return total
 
 
+def job_cpus(reserve: int) -> list[int]:
+    """The logical CPUs jobs may use: all but the first ``reserve`` (Windows
+    handles most interrupts on the first ones)."""
+    return list(range(os.cpu_count() or 1))[reserve:]
+
+
+def limit_cpu(pids, low: bool, reserve: int) -> None:
+    """Keep these processes out of the desktop's way: below normal priority
+    (``low``), and off the first ``reserve`` logical CPUs. What they start later
+    inherits both. A process that chose its own priority or CPUs keeps them.
+    Best effort: macOS has no CPU affinity, and Linux lets no one but root
+    raise a priority again."""
+    normal, below = (psutil.NORMAL_PRIORITY_CLASS, psutil.BELOW_NORMAL_PRIORITY_CLASS) if IS_WINDOWS else (0, 10)
+    n = os.cpu_count() or 1
+    cpus = job_cpus(reserve)
+    for pid in pids:
+        try:
+            p = psutil.Process(pid)
+            want = below if low else normal
+            if p.nice() in (normal, below) and p.nice() != want:
+                p.nice(want)
+        except (psutil.Error, OSError):
+            pass
+        # Above 64 CPUs, Windows splits them into groups that a mask can't span.
+        if not cpus or not hasattr(psutil.Process, "cpu_affinity") or (IS_WINDOWS and n > 64):
+            continue
+        try:
+            p = psutil.Process(pid)
+            have = sorted(p.cpu_affinity())
+            # Every CPU, or all but the first few: not limited yet, or by us.
+            if have and have != cpus and have == list(range(have[0], n)):
+                p.cpu_affinity(cpus)
+        except (psutil.Error, OSError, ValueError):
+            pass
+
+
 def suspend_tree(pid: int | None, ctime: float | None = None) -> bool:
     p = get_proc(pid, ctime)
     if p is None:

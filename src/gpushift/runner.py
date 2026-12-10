@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from . import _proc, control, db, gpus, paths
+from . import _proc, config, control, db, gpus, paths
 
 
 def _job_env(j: dict, vendor: str = "nvidia") -> dict[str, str]:
@@ -87,6 +87,11 @@ def run(job_id: int) -> int:
         db.update(con, job_id, runner_pid=os.getpid(), runner_ctime=me_ctime, attempts=j["attempts"] + 1)
         j = db.get_job(con, job_id)
 
+    try:
+        cfg = config.load()
+        _proc.limit_cpu([os.getpid()], cfg.cpu_low_priority, cfg.cpu_reserve)  # the job inherits it
+    except Exception:
+        pass  # e.g. an invalid config: the daemon kept the last valid one and sets the limits at its next poll
     env = _job_env(j, gpus.vendor())
     args, shell = _popen_args(j, env)
     started = time.time()

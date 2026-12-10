@@ -591,6 +591,36 @@ def test_memory_mapped_files_are_not_booked(q, tmp_path):
     assert 0 < q.job(jid)["peak_ram_mb"] < 150
 
 
+@pytest.mark.skipif(sys.platform == "darwin" or (os.cpu_count() or 1) < 4, reason="needs CPU affinity and 4 CPUs")
+def test_jobs_leave_cpu_for_the_desktop(q):
+    import psutil
+
+    n = os.cpu_count()
+    if len(psutil.Process().cpu_affinity()) != n:
+        pytest.skip("the tests themselves may not use every CPU")
+    low = psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 10
+    q.kill_daemon()
+    q.write_config("cpu_reserve = 1\n")
+    q.start()
+    # The limits must reach what the job starts, from its first moment on.
+    child = "import os, psutil; p = psutil.Process(); print('cpu', int(p.nice()), len(p.cpu_affinity()))"
+    script = f"import subprocess, sys, time; subprocess.run([sys.executable, '-c', {child!r}]); time.sleep(30)"
+    jid = q.submit("--cpu", "--", PY, "-c", script)
+    q.wait_state(jid, "running")
+    end = time.time() + 20
+    while (want := f"cpu {int(low)} {n - 1}") not in (log := q.gpushift("logs", str(jid)).stdout):
+        assert time.time() < end, f"no {want!r} in: {log}"
+        time.sleep(0.2)
+    # A config change reaches jobs that already run.
+    job = psutil.Process(q.job(jid)["pid"])
+    q.write_config("cpu_reserve = 2\n")
+    end = time.time() + 20
+    while len(job.cpu_affinity()) != n - 2 and time.time() < end:
+        time.sleep(0.2)
+    assert job.cpu_affinity() == list(range(2, n))
+    q.gpushift("cancel", str(jid))
+
+
 def test_dashboard(q, tmp_path):
     import socket
     import urllib.error
