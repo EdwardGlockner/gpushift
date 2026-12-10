@@ -669,6 +669,8 @@ def status_data(con, cfg) -> dict:
         # machines that joined this one, and unfinished jobs that are on one of them or wait for one
         "nodes": [node_public(n) for n in db.nodes(con)],
         "elsewhere": [job_public(con, j) for j in db.elsewhere(con)],
+        # heavy work Claude sessions run without the queue (see outside.py)
+        "outside": [{k: v for k, v in r.items() if k not in ("ctime", "told")} for r in db.get_kv(con, "outside", [])],
         "queue": q,
         "recent": [job_public(con, j) for j in db.recent(con, 5)],
         "cpu": control.cpu_reading(con),
@@ -747,6 +749,8 @@ def cmd_status(a) -> int:
     for j in s["running"]:
         if j["stall"]:
             print(f"  job {j['id']} looks stuck: {j['stall']}. Check `gpushift logs {j['id']}`.")
+    for r in s["outside"]:
+        print(f"  outside the queue (session {r['session'][:4]}): {notify.outside_text(r)}.")
     print()
     if s["queue"]:
         print(f"Queue ({len(s['queue'])} waiting)")

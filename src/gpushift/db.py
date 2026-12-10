@@ -428,6 +428,18 @@ def take_stalled(con, session: str | None, job_id: int | None = None) -> list[di
     return jobs
 
 
+def take_outside(con, session: str) -> list[dict]:
+    """Heavy work this session runs without the queue (see outside.py) that it
+    was not told about; marks it as told (call inside a tx)."""
+    runs = get_kv(con, "outside", [])
+    new = [r for r in runs if r["session"] == session and not r["told"]]
+    if new:
+        for r in new:
+            r["told"] = True
+        set_kv(con, "outside", runs)
+    return new
+
+
 def take_ram_warned(con, session: str | None, job_id: int | None = None) -> list[dict]:
     """This session's unfinished jobs (or just job ``job_id``) with a RAM
     warning nobody was told about; marks them as told (call inside a tx)."""

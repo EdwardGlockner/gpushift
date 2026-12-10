@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import _proc, config, control, cpustat, db, gpus, nodes, notify, paths, scheduler
+from . import _proc, config, control, cpustat, db, gpus, nodes, notify, outside, paths, scheduler
 
 log = logging.getLogger("gpushift.daemon")
 
@@ -157,6 +157,8 @@ class Daemon:
         self.snap: _proc.Snapshot | None = None  # process tree, taken once per poll
         self.job_pids: dict[int, set[int]] = {}  # job id -> its processes (runner and job), per poll
         self.cpu_seen: dict[int, tuple[float, float]] = {}  # job id -> (when, CPU seconds its processes had used)
+        self.outside = outside.Scanner()  # heavy work agents run without the queue
+        self.last_outside = 0.0
         self.listener = nodes.Listener()  # for machines that joined this one (`gpushift serve`)
 
     def _cfg_mtime(self) -> float:
@@ -197,6 +199,7 @@ class Daemon:
         self.measure_jobs()
         self.measure_cpu_use()
         self.check_stalls()
+        self.check_outside()
         self.poll_cpu()
 
     def read_job_processes(self) -> None:
@@ -295,6 +298,34 @@ class Daemon:
                     notify.desktop(f"gpushift: {what} looks stuck", note[:200])
         except Exception:  # never let a check stop the scheduler
             log.exception("stall check failed")
+
+    def check_outside(self) -> None:
+        """Note long or RAM-hungry work that Claude sessions run without the
+        queue: the session hears about it once (hook) and the desktop shows it."""
+        now = time.time()
+        if self.snap is None or now - self.last_outside < outside.EVERY:
+            return
+        try:
+            skip = {os.getpid()}.union(*self.job_pids.values())
+            heavy = self.outside.scan(self.snap, skip, now)
+            if heavy is None:  # more processes to look at: go on at the next poll
+                return
+            self.last_outside = now
+            with db.tx(self.con):
+                before = {(r["pid"], r["ctime"]): r for r in db.get_kv(self.con, "outside", [])}
+                for r in heavy:
+                    r["told"] = before.get((r["pid"], r["ctime"]), {}).get("told", False)
+                if heavy or before:
+                    db.set_kv(self.con, "outside", heavy)
+            for r in heavy:
+                if (r["pid"], r["ctime"]) in before:
+                    continue
+                log.warning("outside the queue: %s", notify.outside_text(r))
+                if self.cfg.notify_desktop != "off":
+                    notify.desktop("gpushift: heavy work outside the queue", notify.outside_text(r)[:200])
+        except Exception:  # never let a check stop the scheduler
+            log.exception("check for work outside the queue failed")
+            self.last_outside = now
 
     def measure_ram(self) -> None:
         """Record how much RAM each active job uses (and its peak while running),

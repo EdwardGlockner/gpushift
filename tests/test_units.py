@@ -669,3 +669,46 @@ def test_cpu_temperature_prefers_the_package_sensor():
     assert pick_cpu_temp(lhm) == 61.2
     assert pick_cpu_temp([("coretemp", "Core 0", 50.0), ("coretemp", "Core 1", 55.0)]) == 55.0
     assert pick_cpu_temp([("nvme", "Composite", 40.0), ("acpitz", "", 27.8)]) is None
+
+
+def test_heavy_work_outside_the_queue_is_reported_once(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import time
+
+    from gpushift import _proc, db, hook, outside
+
+    env = dict(os.environ, CLAUDE_CODE_SESSION_ID="s1")
+    spin = [sys.executable, "-c", "while True: pass"]
+    # The agent's shell waits while the program under it works; a server only waits.
+    shell = [sys.executable, "-c", f"import subprocess; subprocess.run({spin!r})"]
+    idle = [sys.executable, "-c", "import time; time.sleep(60)"]
+    procs = [subprocess.Popen(c, env=env) for c in (shell, idle, spin)]
+    procs.append(subprocess.Popen(spin, env=dict(env, GPUSHIFT_JOB_ID="7")))  # a job of another queue
+    try:
+        time.sleep(3)
+        monkeypatch.setattr(outside, "LONG_S", 2.0)
+        monkeypatch.setattr(outside, "CORES", 0.2)
+        snap, scanner = _proc.Snapshot(), outside.Scanner()
+        monkeypatch.setattr(outside, "LOOK_S", 0.0)
+        assert scanner.scan(snap, set(), time.time()) is None  # looks at a few processes at a time
+        monkeypatch.setattr(outside, "LOOK_S", 60.0)
+        job = set(snap.tree(procs[2].pid))  # this one is a job of this queue
+        runs = [r for r in scanner.scan(snap, job, time.time()) if r["session"] == "s1"]
+        assert [r["pid"] for r in runs] == [procs[0].pid]
+        assert "while True" in runs[0]["command"]
+        # Scanning again must not count the same CPU time twice.
+        again = [r for r in scanner.scan(snap, job, time.time()) if r["session"] == "s1"]
+        assert again[0]["cores"] <= 1.3
+        monkeypatch.setattr(outside, "LONG_S", 900.0)
+        assert not [r for r in scanner.scan(snap, job, time.time()) if r["session"] == "s1"]  # a short run is fine
+    finally:
+        for p in procs:
+            _proc.kill_tree(p.pid)
+
+    monkeypatch.setenv("GPUSHIFT_HOME", str(tmp_path))
+    con = db.connect()
+    db.set_kv(con, "outside", [dict(runs[0], told=False)])
+    assert hook.notify_session({"session_id": "other"}) is None
+    assert "gpushift submit --cpu" in hook.notify_session({"session_id": "s1"})
+    assert hook.notify_session({"session_id": "s1"}) is None

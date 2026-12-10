@@ -1,6 +1,6 @@
 ---
 name: gpu-queue
-description: Use whenever you are about to run anything that uses a GPU (training, fine-tuning, evaluation, inference, benchmarks, torchrun/accelerate/deepspeed) on a machine with the gpushift queue. GPUs are shared with other sessions, so GPU work must be submitted with `gpushift submit` instead of launched directly. Also covers checking the queue, reading job logs and results, making training scripts resumable, and what to do when asked to pause, free or stop the GPUs.
+description: Use whenever you are about to run anything that uses a GPU (training, fine-tuning, evaluation, inference, benchmarks, torchrun/accelerate/deepspeed), or long or heavy CPU work (over ~15 minutes or over ~4 GB RAM, e.g. CPU evals, preprocessing, simulations, sweeps), on a machine with the gpushift queue. The machine is shared with other sessions, so such work must be submitted with `gpushift submit` instead of launched directly. Also covers checking the queue, reading job logs and results, making training scripts resumable, and what to do when asked to pause, free or stop the GPUs.
 ---
 
 # GPU queue (gpushift)
@@ -16,6 +16,12 @@ jobs (OOM, slowdowns, corrupt results), so don't do it.
    `accelerate launch`, `deepspeed`, or `CUDA_VISIBLE_DEVICES=... python ...`.
    Use `gpushift submit <preset> -- <command>`. A hook enforces this for common
    patterns; if it blocks you, resubmit through gpushift. Don't look for ways around it.
+   **The same goes for long or heavy CPU work:** anything you expect to run longer than
+   ~15 minutes or to need over ~4 GB RAM goes in with `gpushift submit --cpu`, also when it
+   is a background command or a loop of short runs. It takes CPU and RAM from the jobs
+   around it. Small CPU runs don't need the queue. If you can't tell how long it
+   takes, time a small part first. gpushift tells you (and the user) when work you
+   started directly turns out heavy.
 2. **Look before you submit:** `gpushift status` (compact, includes estimated starts;
    `--json` when you need to parse it, don't truncate it with `head`). Never guess
    whether a GPU is free.
@@ -194,7 +200,8 @@ Lightning).
 
 ## Not GPU work?
 
-The hook only targets GPU launches. If it blocks something that doesn't use a GPU
+Long or heavy CPU work still goes through the queue, with `--cpu` (rule 1). The hook
+only recognizes GPU launches. If it blocks something small that doesn't use a GPU
 (e.g. a script named `train_test_split.py`), append `# no-queue` to the command and
-run it again. Quick checks such as `python -c "import torch; ..."`, `--help`, and
+run it again. Never use `# no-queue` for a run that is long or needs much RAM. Quick checks such as `python -c "import torch; ..."`, `--help`, and
 pytest are never blocked.

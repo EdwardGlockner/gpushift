@@ -114,6 +114,27 @@ def stall_for_agent(jobs: list[dict]) -> str:
     )
 
 
+def outside_text(r: dict) -> str:
+    """Heavy work running without the queue (r: see outside.Scanner.scan)."""
+    return (
+        f"`{r['command']}` (pid {r['pid']}) has run {_dur(r['ran_s'])}, keeps {r['cores']:.1f} CPU cores busy "
+        f"and holds {_gb(r['ram_mb'])} RAM"
+    )
+
+
+def outside_for_agent(runs: list[dict]) -> str:
+    """The note added to a Claude session that runs heavy work without the queue."""
+    return (
+        "Warning from the gpushift queue: you are running heavy work outside the queue, where it slows down the "
+        "jobs of other sessions and the scheduler can't plan around it:\n"
+        + "\n".join(f"- {outside_text(r)}." for r in runs)
+        + "\nIf it still has long to go and little is lost by starting over, stop it and submit it with "
+        "`gpushift submit --cpu --eta <estimate> -- <command>` (or a GPU preset if it uses a GPU). If it is nearly "
+        "done, or is a server or app the user wants running, leave it. Submit long or heavy work from now on, also "
+        "when it only uses the CPU."
+    )
+
+
 def _gb(mb: float) -> str:
     return f"{mb / 1024:.1f} GB"
 

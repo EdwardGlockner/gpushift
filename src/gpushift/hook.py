@@ -287,7 +287,8 @@ def message(v: Verdict) -> str:
         "Presets: --light (small job sharing a GPU), --one (1 GPU), --two (all GPUs), --exclusive (whole machine), "
         "--cpu (no GPU). Check `gpushift status` first, then keep working and check back with "
         "`gpushift logs <id>` / `gpushift wait <id>`.\n"
-        "If this command does not use a GPU (or is a quick check), re-run it with `# no-queue` appended."
+        "If it only uses the CPU but runs longer than ~15 minutes or needs over ~4 GB RAM, submit it with --cpu. "
+        "Only a quick, small command may skip the queue: re-run it with `# no-queue` appended."
     )
 
 
@@ -326,10 +327,12 @@ def notify_session(data: dict) -> str | None:
             db.update(con, j["id"], notified=1)
         stuck = db.take_stalled(con, session)
         ram = db.take_ram_warned(con, session)
+        outside = db.take_outside(con, session)
     notes = (
         ([notify.for_agent(jobs)] if jobs else [])
         + ([notify.stall_for_agent(stuck)] if stuck else [])
         + ([notify.ram_for_agent(ram)] if ram else [])
+        + ([notify.outside_for_agent(outside)] if outside else [])
     )
     return "\n\n".join(notes) or None
 
