@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.23 (2026-12-10)
+
+- Jobs no longer make the machine sluggish by using all of its CPU. They run
+  below normal priority, so other programs get the CPU first
+  (`cpu_low_priority`), and leave a sixth of the logical CPUs alone, 2 of 12
+  (`cpu_reserve`, not on macOS). Jobs already running get both when the daemon
+  restarts.
+
 ## 0.1.22 (2026-12-10)
 
 - Long or heavy CPU work belongs in the queue too. The skill now tells agents to
