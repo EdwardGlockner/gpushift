@@ -201,17 +201,24 @@ def unfreeze(j: dict, now: float) -> dict:
 
 
 def to_front(con, job_id: int) -> str:
-    """Move a queued job to the front of the queue (--priority / `gpushift priority`)."""
+    """Move a queued job to the front of the queue (--priority / `gpushift priority`),
+    or right behind the last queued job it waits for (--after)."""
     with db.tx(con):
         queue = db.queued(con)
         if job_id not in [q["id"] for q in queue]:
             cur = db.get_job(con, job_id)
             return f"job {job_id} is {cur['state'] if cur else 'not found'}, not queued"
-        problem = order_problem(queue, [job_id] + [q["id"] for q in queue if q["id"] != job_id])
-        if problem:
-            return problem
-        db.update(con, job_id, position=db.front_position(con), prio=1)
-    return f"job {job_id} moved to the front of the queue"
+        job = next(q for q in queue if q["id"] == job_id)
+        if _last_dep(queue, job) < 0:
+            db.update(con, job_id, position=db.front_position(con), prio=1)
+            return f"job {job_id} moved to the front of the queue"
+    return move(con, job_id, queue[0]["id"])
+
+
+def _last_dep(queue: list[dict], job: dict) -> int:
+    """Index in the queue of the last job that ``job`` waits for (--after); -1: none."""
+    deps = job.get("after_ids") or []
+    return max((n for n, j in enumerate(queue) if j["id"] in deps), default=-1)
 
 
 def requeue_front(con, job_id: int, *, note: str, resume: bool = True, from_states=db.ACTIVE) -> bool:
@@ -896,8 +903,9 @@ def order_problem(queue: list[dict], order: list[int]) -> str | None:
 
 def move(con, job_id: int, before: int | None) -> str:
     """Move a queued job to just before another queued job (None: to the end).
-    A job moved up is pinned like --priority (later reordering never pushes it
-    back); a job moved down loses that."""
+    A job that waits for another one (--after) goes no higher than right behind
+    it. A job moved up is pinned like --priority (later reordering never pushes
+    it back); a job moved down loses that."""
     with db.tx(con):
         queue = db.queued(con)
         ids = [j["id"] for j in queue]
@@ -911,6 +919,12 @@ def move(con, job_id: int, before: int | None) -> str:
         old = ids.index(job_id)
         rest = [j for j in queue if j["id"] != job_id]
         at = len(rest) if before is None else next(i for i, j in enumerate(rest) if j["id"] == before)
+        dep = _last_dep(rest, queue[old])
+        behind = rest[dep]["id"] if at <= dep else None
+        if behind is not None:
+            at = dep + 1
+            if at == old:
+                return f"job {job_id} is already right behind job {behind}, which it waits for (--after)"
         order = [j["id"] for j in rest]
         order.insert(at, job_id)
         problem = order_problem(queue, order)
@@ -934,6 +948,8 @@ def move(con, job_id: int, before: int | None) -> str:
             pos = (lo + hi) / 2
         up = at < old
         db.update(con, job_id, position=pos, prio=1 if up else 0)
+    if behind is not None:
+        return f"job {job_id} moved to right behind job {behind}, which it waits for (--after)"
     where = "the end" if before is None else f"before job {before}"
     return f"job {job_id} moved to {where}"
 

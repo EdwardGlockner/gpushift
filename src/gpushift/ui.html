@@ -624,8 +624,11 @@ function moveTo(id, before) {
   const queue = byTurn(last.queue), from = queue.findIndex((j) => j.id === id);
   if (from >= 0) {
     const [job] = queue.splice(from, 1);
-    const at = before == null ? -1 : queue.findIndex((j) => j.id === before);
-    queue.splice(at < 0 ? queue.length : at, 0, job);
+    let at = before == null ? -1 : queue.findIndex((j) => j.id === before);
+    if (at < 0) at = queue.length;
+    // Like the daemon: no higher than right behind the jobs it waits for (--after).
+    queue.forEach((j, n) => { if ((job.after || []).includes(j.id)) at = Math.max(at, n + 1); });
+    queue.splice(at, 0, job);
     queue.forEach((j, n) => { j.turn = n + 1; });
   }
   movesPending++;

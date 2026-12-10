@@ -373,22 +373,32 @@ def test_dragging_jobs_in_the_queue(tmp_path):
     assert "not queued" in control.move(con, 2, before=99)
 
 
-def test_a_job_cannot_be_moved_ahead_of_a_job_it_waits_for(tmp_path):
+def test_a_job_moved_up_stops_behind_the_job_it_waits_for(tmp_path):
     from gpushift import control, db
 
     con = _queue_db(tmp_path, [("a", 600, 0)] * 4)
     db.update(con, 3, after_ids=[2])  # job 3: --after 2
     order = lambda: [j["id"] for j in control.ordered_queue(con)]  # noqa: E731
-    assert "can't go ahead" in control.move(con, 3, before=2)
-    assert "can't go ahead" in control.move(con, 3, before=1)
+    assert "already right behind job 2" in control.move(con, 3, before=2)
+    assert "already right behind job 2" in control.to_front(con, 3)
     assert "can't go ahead" in control.move(con, 2, before=None)  # the job it waits for, behind it
-    assert "can't go ahead" in control.to_front(con, 3)
     assert order() == [1, 2, 3, 4]
     # Moving both, or moving them around each other in the allowed order, is fine.
     assert "moved" in control.move(con, 2, before=1)
     assert "moved" in control.move(con, 3, before=1)
     assert order() == [2, 3, 1, 4]
     assert "moved" in control.to_front(con, 2)
+    # To the top, one after the other: the second lands behind the first.
+    control.move(con, 4, before=2)
+    control.move(con, 1, before=2)
+    assert order() == [4, 1, 2, 3]
+    control.to_front(con, 2)
+    assert "right behind job 2" in control.move(con, 3, before=2)
+    assert order() == [2, 3, 4, 1]
+    assert db.get_job(con, 3)["prio"] == 1
+    control.move(con, 3, before=None)
+    assert "right behind job 2" in control.to_front(con, 3)
+    assert order() == [2, 3, 4, 1]
 
 
 def test_cpu_reading():
