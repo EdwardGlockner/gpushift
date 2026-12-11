@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.24 (2026-12-11)
+
+- A resumed conversation (`claude --continue`, `--resume`) is told which of its
+  jobs are still open and to run `gpushift wait` again: the one it had in the
+  background ended with the old Claude Code process, so nothing woke it up.
+- Jobs survive `/clear` in a resumed conversation too. They stayed with the old
+  one.
+
 ## 0.1.23 (2026-12-10)
 
 - Jobs no longer make the machine sluggish by using all of its CPU. They run
