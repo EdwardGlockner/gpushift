@@ -185,6 +185,36 @@ def ram_for_agent(jobs: list[dict]) -> str:
     )
 
 
+def _job_lines(jobs: list[dict]) -> str:
+    lines = []
+    for j in jobs:
+        what = f"job {j['id']} ({j['tag']})" if j.get("tag") else f"job {j['id']}"
+        lines.append(f"- {what}, {j['state']}: `{j['command'][:160]}`")
+    return "\n".join(lines)
+
+
+def after_resume(jobs: list[dict]) -> str:
+    """The note added to a resumed session: which of its jobs are still open,
+    and that nothing wakes it up for them until it waits again."""
+    ended = [j for j in jobs if j["state"] in ("done", "failed", "cancelled")]
+    open_ = [j for j in jobs if j not in ended]
+    parts = []
+    if open_:
+        one = len(open_) == 1
+        parts.append(
+            "Note from the gpushift GPU queue: this conversation was resumed, and "
+            + ("a job it submitted is" if one else f"{len(open_)} jobs it submitted are")
+            + " still queued or running:\n"
+            + _job_lines(open_)
+            + "\nA `gpushift wait` started before the resume has most likely ended with the old Claude process. "
+            "Unless one is still running, run `gpushift wait` in the background again now, so you are woken up when "
+            + ("it ends." if one else "the next one ends.")
+        )
+    if ended:
+        parts.append(for_agent(ended))
+    return "\n\n".join(parts)
+
+
 def after_clear(jobs: list[dict]) -> str:
     """The note added to a session started by /clear: the jobs the
     conversation before it submitted are now its own."""
@@ -192,10 +222,6 @@ def after_clear(jobs: list[dict]) -> str:
     open_ = [j for j in jobs if j not in ended]
     parts = []
     if open_:
-        lines = []
-        for j in open_:
-            what = f"job {j['id']} ({j['tag']})" if j.get("tag") else f"job {j['id']}"
-            lines.append(f"- {what}, {j['state']}: `{j['command'][:160]}`")
         parts.append(
             "Note from the gpushift GPU queue: before /clear, this conversation submitted "
             + ("a job that is" if len(open_) == 1 else f"{len(open_)} jobs that are")
@@ -204,7 +230,7 @@ def after_clear(jobs: list[dict]) -> str:
             + " yours now, and you will be told when "
             + ("it ends" if len(open_) == 1 else "each one ends")
             + ".\n"
-            + "\n".join(lines)
+            + _job_lines(open_)
             + "\nIf you are waiting on "
             + ("it" if len(open_) == 1 else "them")
             + ", run `gpushift wait` in the background so you are woken up when the next one ends."

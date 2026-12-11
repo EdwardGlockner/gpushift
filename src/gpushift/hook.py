@@ -353,33 +353,41 @@ def _remember(con, session: str) -> None:
         pass
 
 
-def after_clear(data: dict) -> str | None:
-    """SessionStart after /clear: move the jobs the conversation before it
-    submitted to the new session, and say what they are (its context is gone)."""
+def session_start(data: dict) -> str | None:
+    """SessionStart. After /clear: move the jobs the conversation before it
+    submitted to the new session, and say what they are (its context is gone).
+    After a resume: list its jobs, as the `gpushift wait` it had in the
+    background ended with the old Claude process."""
     from . import _proc, db, notify, paths
 
     session = data.get("session_id")
-    if not session or data.get("source") != "clear" or not paths.db_file().exists():
+    source = data.get("source")
+    if not session or source not in ("clear", "resume") or not paths.db_file().exists():
         return None
     proc = _proc.claude_process()
     if not proc:
         return None
     con = db.connect()
     with db.tx(con):
-        _, jobs = db.hand_over(con, session, *proc)
+        if source == "resume":
+            jobs = db.resume_session(con, session, *proc)
+        else:
+            _, jobs = db.hand_over(con, session, *proc)
         for j in jobs:
             if j["state"] in db.FINAL:
                 db.update(con, j["id"], notified=1)
-    return notify.after_clear(jobs) if jobs else None
+    if not jobs:
+        return None
+    return notify.after_resume(jobs) if source == "resume" else notify.after_clear(jobs)
 
 
 def main(event: str = "pretooluse") -> int:
     if event in ("notify", "sessionstart"):
         # PostToolUse / UserPromptSubmit: tell the agent about its ended jobs.
-        # SessionStart (after /clear): hand it the jobs of the conversation before.
+        # SessionStart (after /clear or a resume): tell it which jobs are its own.
         try:
             data = json.load(sys.stdin)
-            text = notify_session(data) if event == "notify" else after_clear(data)
+            text = notify_session(data) if event == "notify" else session_start(data)
         except Exception:
             return 0
         if text:

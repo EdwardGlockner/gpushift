@@ -26,7 +26,7 @@
     ],
     "SessionStart": [
       {
-        "matcher": "clear",
+        "matcher": "clear|resume",
         "hooks": [
           {
             "type": "command",

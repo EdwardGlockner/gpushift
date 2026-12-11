@@ -493,6 +493,31 @@ def test_clear_hands_over_only_within_the_same_claude_process(q):
     assert q.job(jid)["session"] == "sess-a"
 
 
+def test_resumed_session_is_told_to_wait_again(q):
+    q.env.update(CLAUDE_CODE_SESSION_ID="sess-a", GPUSHIFT_CLAUDE_PID=str(os.getpid()))
+    slow = q.submit("--tag", "sft", "--one", *ticker())
+    bad = q.submit("--cpu", "--", PY, "-c", "raise SystemExit('boom')")
+    _hook_notify(q, "sess-a")
+    q.wait_state(bad, "failed")
+    q.wait_state(slow, "running")
+    other = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"])  # Claude was restarted
+    try:
+        note = _hook_clear(q, "sess-a", source="resume", claude_pid=other.pid)
+        assert f"job {slow} (sft), running" in note and "run `gpushift wait` in the background again" in note
+        assert f"job {bad}" in note and "boom" in note
+        assert _hook_notify(q, "sess-a").stdout == ""  # the failure is not reported twice
+        # /clear in the new process still hands the jobs over.
+        assert f"job {slow} (sft)" in _hook_clear(q, "sess-b", claude_pid=other.pid)
+        assert q.job(slow)["session"] == "sess-b"
+        # Going back to the old conversation: a wait there is about its own jobs again.
+        assert _hook_clear(q, "sess-a", source="resume", claude_pid=other.pid) == ""
+        new = q.submit("--cpu", "--", PY, "-c", "pass")
+        r = subprocess.run([PY, "-m", "gpushift", "wait"], env=q.env, capture_output=True, text=True, timeout=60)
+        assert f"job {new}" in r.stdout
+    finally:
+        other.kill()
+
+
 def test_wait_started_before_clear_follows_the_jobs(q):
     q.env.update(CLAUDE_CODE_SESSION_ID="sess-a", GPUSHIFT_CLAUDE_PID=str(os.getpid()))
     jid = q.submit("--one", *ticker())

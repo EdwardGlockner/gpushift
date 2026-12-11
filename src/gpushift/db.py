@@ -373,6 +373,27 @@ def remember_session(con, session: str, pid: int, ctime: float) -> None:
     con.execute("DELETE FROM sessions WHERE seen_at < ?", (now - SESSION_KEEP_S,))
 
 
+def resume_session(con, session: str, pid: int, ctime: float) -> list[dict]:
+    """``session`` was resumed in the Claude process (pid, ctime): it runs there
+    now, so a later /clear hands its jobs over. Returns its jobs that are
+    unfinished, or ended but not yet reported; call inside a tx."""
+    remember_session(con, session, pid, ctime)
+    # A conversation /clear once replaced is live again and speaks for itself.
+    con.execute("UPDATE sessions SET cleared_into=NULL WHERE session=?", (session,))
+    return _unreported(con, session)
+
+
+def _unreported(con, session: str) -> list[dict]:
+    return [
+        decode(r)
+        for r in con.execute(
+            "SELECT * FROM jobs WHERE session=? AND (state NOT IN ('done','failed','cancelled') OR notified=0) "
+            "ORDER BY id",
+            (session,),
+        )
+    ]
+
+
 def hand_over(con, session: str, pid: int, ctime: float) -> tuple[str | None, list[dict]]:
     """After /clear: ``session`` is new in the Claude process (pid, ctime).
     Moves the jobs of the session that ran there before (unfinished, or ended
@@ -387,14 +408,7 @@ def hand_over(con, session: str, pid: int, ctime: float) -> tuple[str | None, li
         return None, []
     old = row["session"]
     con.execute("UPDATE sessions SET cleared_into=? WHERE session=?", (session, old))
-    jobs = [
-        decode(r)
-        for r in con.execute(
-            "SELECT * FROM jobs WHERE session=? AND (state NOT IN ('done','failed','cancelled') OR notified=0) "
-            "ORDER BY id",
-            (old,),
-        )
-    ]
+    jobs = _unreported(con, old)
     for j in jobs:
         update(con, j["id"], session=session)
         j["session"] = session

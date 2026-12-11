@@ -144,7 +144,8 @@ and [Lightning](examples/lightning_resumable.py).
   `# no-queue` to a command to let it through.
 - **Wake-ups**: agents run `gpushift wait` in the background, so a session hears
   when its jobs end, even if it was idle. After `/clear`, the new conversation
-  takes over the jobs of the one before and hears about them too.
+  takes over the jobs of the one before and hears about them too. A resumed
+  conversation is reminded to wait again, since its wait ended with Claude Code.
 - **Commands**: `/gpushift:queue`, `/gpushift:priority`, `/gpushift:cancel`,
   `/gpushift:free` and `/gpushift:resume`.
 
