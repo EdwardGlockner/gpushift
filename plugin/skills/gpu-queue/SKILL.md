@@ -39,7 +39,7 @@ jobs (OOM, slowdowns, corrupt results), so don't do it.
    shows the other machines, and `gpushift status` shows jobs that run on them.
 7. **Never run `gpushift free` or `gpushift resume`.** They pause or resume every session's
    GPU work and are reserved for the user (`/gpushift:free`, `/gpushift:resume`). If the user asks you
-   to pause, free or stop the GPUs, show them `gpushift status` and tell them to run
+   to pause, free or stop the GPUs, show them `gpushift status --md` and tell them to run
    `/gpushift:free` (`/gpushift:free --soft` only freezes) and later `/gpushift:resume`. Don't go hunting
    through `nvidia-smi` or other tools.
 8. **Let gpushift wake you; don't block or poll.** Right after submitting, run
@@ -133,6 +133,7 @@ use `cuda:0`..`cuda:N-1` and not hardcode physical GPU ids.
 ```bash
 gpushift status            # human view: each GPU, CPU, queue, estimated starts, mode
 gpushift status --json     # stable schema (see below)
+gpushift status --md       # Markdown tables: when the user asks to see the queue, paste this as-is (not in a code block)
 gpushift logs <id>         # full output; -n 50 for the tail; -f to follow
 gpushift wait <id> --timeout 30m   # blocks; exit code mirrors the job's
 gpushift show <id> --json  # one job's details (state, exit_code, log path, note)
