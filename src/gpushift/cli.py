@@ -716,7 +716,11 @@ def cmd_status(a) -> int:
     }[mode]
     dm = "running" if s["daemon"]["running"] else "NOT RUNNING (`gpushift start`)"
     ram = s["ram"]
-    ram_txt = f"  |  RAM: jobs booked {ram['booked_mb'] / 1024:.1f} of {ram['budget_mb'] / 1024:.1f} GB allowed" if ram else ""
+    ram_txt = (
+        f"  |  RAM: jobs booked {ram['booked_mb'] / 1024:.1f} of {ram['budget_mb'] / 1024:.1f} GB allowed"
+        if ram
+        else ""
+    )
     if ram and ram["booked_mb"] > ram["budget_mb"]:
         ram_txt += " (overbooked)"
     print(
@@ -800,6 +804,42 @@ def _job_name(j: dict) -> str:
     return _cell(trunc(j["tag"] or j["command"], 28))
 
 
+def session_title(sid: str | None, _seen: dict = {}) -> str | None:  # noqa: B006 (cache)
+    """The name the user gave a Claude session (/rename, or the remote-control
+    name), following /clear back to the session it came from; None if none."""
+    if not sid:
+        return None
+    if sid in _seen:
+        return _seen[sid]
+    _seen[sid] = None
+    root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    title = parent = None
+    for f in root.glob(f"*/{sid}.jsonl"):
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"custom-title"' not in line and '"derived-from"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("type") == "custom-title" and d.get("customTitle"):
+                        title = d["customTitle"]
+                    elif d.get("type") == "derived-from" and d.get("sessions"):
+                        parent = d["sessions"][0].get("id")
+        except OSError:
+            pass
+        break
+    _seen[sid] = title or session_title(parent)
+    return _seen[sid]
+
+
+def _who(j: dict) -> str:
+    """The job's Claude session name, else its project folder."""
+    return _cell(trunc(session_title(j["session"]) or j["project"] or "", 22))
+
+
 def status_md(con, s: dict, est: dict, est_spans: dict, why: dict, never: list[int]) -> list[str]:
     """`gpushift status` as Markdown tables, for chat apps that wrap the wide
     text layout (the /queue command shows this)."""
@@ -812,7 +852,8 @@ def status_md(con, s: dict, est: dict, est_spans: dict, why: dict, never: list[i
     if ram:
         r = f"RAM: jobs booked {ram['booked_mb'] / 1024:.1f} of {ram['budget_mb'] / 1024:.1f} GB allowed"
         head.append(r + (" (**overbooked**)" if ram["booked_mb"] > ram["budget_mb"] else ""))
-    out = [" · ".join(head), "", "**Running now**", "", "| where | job | tag | ran | note |", "|---|---|---|---|---|"]
+    out = [" · ".join(head), "", "**Running now**", "",
+           "| where | job | session | tag | ran / takes | note |", "|---|---|---|---|---|---|"]  # fmt: skip
     by_id = {j["id"]: j for j in s["running"]}
 
     def note(j):
@@ -821,40 +862,42 @@ def status_md(con, s: dict, est: dict, est_spans: dict, why: dict, never: list[i
         if j["state"] != "running":
             return j["state"]
         exp = j["expected_duration_s"]
-        return f"over its {fmt_dur(exp)} estimate" if exp and j["runtime_s"] > exp else ""
+        return "**over its estimate**" if exp and j["runtime_s"] > exp else ""
 
     def row(where, j):
-        return f"| {where} | {j['id']} | {_job_name(j)} | {fmt_dur(j['runtime_s'])} | {note(j)} |"
+        exp = j["expected_duration_s"]
+        took = fmt_dur(j["runtime_s"]) + (f" / ~{fmt_dur(exp)}" if exp else "")
+        return f"| {where} | {j['id']} | {_who(j)} | {_job_name(j)} | {took} | {note(j)} |"
 
     for g in s["gpus"]:
         mem = f" ({g['mem_used_mb'] / 1024:.1f}/{g['mem_total_mb'] / 1024:.1f} GB)" if g["mem_total_mb"] else ""
         where = f"GPU {g['index']} {short_gpu_name(g['name'] or '')}{mem}" + (" shared" if g["shared"] else "")
         if not g["jobs"]:
-            out.append(f"| {where} | | idle | | |")
+            out.append(f"| {where} | | | idle | | |")
         for k, jid in enumerate(g["jobs"]):
             out.append(row(where if k == 0 else "", by_id[jid]))
     cpu_jobs = [j for j in s["running"] if not j["gpus"]]
     for k, j in enumerate(cpu_jobs):
         out.append(row("CPU" if k == 0 else "", j))
     extra = [f"- outside the queue (session {r['session'][:4]}): {notify.outside_text(r)}" for r in s["outside"]]
-    out += [""] + extra if extra else []
+    out += ["", *extra] if extra else []
     out.append("")
     if not s["queue"]:
         out.append("**Queue** empty")
     else:
-        raw = {q["id"]: q for q in db.queued(con)}
         out += [f"**Queue** ({len(s['queue'])} waiting)", ""]
         startable = [j for j in s["queue"] if j["id"] not in never]
         if startable:
-            out += ["| # | job | tag | preset | waited | starts |", "|---|---|---|---|---|---|"]
+            out += ["| # | job | session | tag | takes | starts |", "|---|---|---|---|---|---|"]
         for j in startable:
-            waited = now - raw[j["id"]]["submitted_at"] if j["id"] in raw else None
+            exp = j["expected_duration_s"]
             start = fmt_start(est.get(j["id"]), s["mode"], est_spans.get(j["id"]))
             if j["waiting_for"] and est.get(j["id"]) is None:
                 start = "after job " + ", ".join(map(str, j["waiting_for"]))
             flag = " (resume)" if j["resume"] else ""
             out.append(
-                f"| {j['position']} | {j['id']} | {_job_name(j)}{flag} | {preset_col(j)} | {fmt_dur(waited)} | {start} |"
+                f"| {j['position']} | {j['id']} | {_who(j)} | {_job_name(j)}{flag} | "
+                f"{'~' + fmt_dur(exp) if exp else '?'} | {start} |"
             )
         if never:
             out += ["", "**Can't start yet**", ""] + [f"- {line}" for line in never_lines(never, why)]
@@ -863,12 +906,18 @@ def status_md(con, s: dict, est: dict, est_spans: dict, why: dict, never: list[i
         out += ["", "**Other machines**", "", "```text", *more[2:], "```"]
     if s["recent"]:
         ended = {r["id"]: r["ended_at"] for r in db.recent(con, 5)}
-        out += ["", "**Finished recently**", "", "| job | tag | result | ran | ended |", "|---|---|---|---|---|"]
+        out += [
+            "",
+            "**Finished recently**",
+            "",
+            "| job | session | tag | result | ran | ended |",
+            "|---|---|---|---|---|---|",
+        ]
         for j in s["recent"]:
             res = j["state"] if j["exit_code"] in (None, 0) else f"**{j['state']}** (exit {j['exit_code']})"
             end = ended.get(j["id"])
             out.append(
-                f"| {j['id']} | {_job_name(j)} | {res} | {fmt_dur(j['runtime_s'])} | "
+                f"| {j['id']} | {_who(j)} | {_job_name(j)} | {res} | {fmt_dur(j['runtime_s'])} | "
                 f"{fmt_dur(now - end) + ' ago' if end else '?'} |"
             )
     return out

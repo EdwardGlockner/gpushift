@@ -4,7 +4,9 @@
 
 - `gpushift status --md` shows the status as Markdown tables, and `/queue`
   uses it, so the queue reads well in the Claude apps instead of as wrapped
-  wide text.
+  wide text. Each job shows the Claude session it came from (its name from
+  `/rename` or Remote Control, else the project folder) and how long it is
+  expected to take.
 - A job held up by RAM now says "jobs may use only 4.9 GB in total (other
   programs use the rest)" instead of "only 4.9 GB is free for jobs", which
   read as if it would start once the running jobs ended. The status line
