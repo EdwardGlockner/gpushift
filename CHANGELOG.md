@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.25 (2026-12-24)
 
 - `gpushift status --md` shows the status as Markdown tables, and `/queue`
   uses it, so the queue reads well in the Claude apps instead of as wrapped
