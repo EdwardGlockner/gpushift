@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.26 (2026-12-24)
+
+- On Windows, a job whose program is a relative path such as
+  `.venv/Scripts/python.exe` no longer fails with "cannot find the file
+  specified". It was looked for in the daemon's folder instead of the job's.
+- `submit` says when a job looks wrong compared with earlier runs of the same
+  command: `--ram` far above or below their peak, or `--eta` off by more than
+  3x. It also says when a `--one` job will hold a whole GPU because its memory
+  need is unknown. The text shows on `check:` lines, and in `hints` with `--json`.
+- The gpu-queue skill starts with a five-point checklist for submitting.
+
 ## 0.1.25 (2026-12-24)
 
 - `gpushift status --md` shows the status as Markdown tables, and `/queue`
