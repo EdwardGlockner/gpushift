@@ -37,7 +37,11 @@ def _popen_args(j: dict, env: dict) -> tuple[list[str] | str, bool]:
     argv = list(j["argv"])
     if j["shell"]:
         return (argv[0] if len(argv) == 1 else subprocess.list2cmdline(argv)), True
-    # On Windows, CreateProcess searches the *parent's* PATH, not env's.
+    # On Windows, CreateProcess searches the *parent's* PATH, not env's, and
+    # finds a relative path such as .venv/Scripts/python.exe from the parent's
+    # folder, not the job's: make it absolute against the job's cwd.
+    if not os.path.isabs(argv[0]) and ("/" in argv[0] or os.sep in argv[0]):
+        argv[0] = os.path.join(j["cwd"], argv[0])
     path = env.get("PATH") or env.get("Path")
     exe = shutil.which(argv[0], path=path)
     if exe:

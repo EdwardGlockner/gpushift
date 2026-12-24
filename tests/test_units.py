@@ -712,3 +712,18 @@ def test_heavy_work_outside_the_queue_is_reported_once(tmp_path, monkeypatch):
     assert hook.notify_session({"session_id": "other"}) is None
     assert "gpushift submit --cpu" in hook.notify_session({"session_id": "s1"})
     assert hook.notify_session({"session_id": "s1"}) is None
+
+
+def test_relative_program_runs_from_the_jobs_folder(tmp_path):
+    """.venv/Scripts/python.exe is found in the job's folder, not the runner's."""
+    from gpushift import runner
+
+    prog = tmp_path / "venv" / "bin" / "prog.exe"
+    prog.parent.mkdir(parents=True)
+    prog.write_bytes(b"")
+    prog.chmod(0o755)
+    job = {"argv": ["venv/bin/prog.exe", "a"], "shell": 0, "cwd": str(tmp_path)}
+    args, shell = runner._popen_args(job, dict(os.environ))
+    assert not shell
+    assert os.path.normcase(args[0]) == os.path.normcase(str(prog))
+    assert args[1:] == ["a"]
