@@ -823,3 +823,24 @@ def test_ram_running_out_requeues_the_newest_job_that_can_be_stopped_safely(q, t
     q.wait_state(res, "done", timeout=40)
     log = q.log(res)
     assert "checkpointed at step" in log and "resumed at step" in log and "finished at step 100" in log
+
+
+def test_submit_flags_ram_eta_and_vram_far_from_earlier_runs(q):
+    from gpushift import db
+
+    job = ["--", PY, "-c", "print('hi')"]
+    first = q.submit("--one", *job)
+    q.wait_state(first, "done")
+    with db.tx(q.con) as con:
+        db.update(con, first, peak_ram_mb=1000, peak_vram_mb=500, total_runtime=60)
+
+    r = json.loads(q.gpushift("submit", "--json", "--no-start", "--one", "--ram", "8G", "--eta", "2h", *job).stdout)
+    hints = " ".join(r["hints"])
+    assert "--ram 8.0 GB is 8x" in hints and "earlier runs of this command took about 1m" in hints
+    assert "--vram" not in hints  # learned from the earlier run: it can share a GPU already
+
+    out = q.gpushift("submit", "--no-start", "--one", "--ram", "500M", "--", PY, "-c", "print('new')").stdout
+    assert "check: it holds a whole GPU" in out and "--ram" not in out  # no earlier runs to compare --ram with
+
+    r = json.loads(q.gpushift("submit", "--json", "--no-start", "--one", "--ram", "500M", *job).stdout)
+    assert any("less than the 1.0 GB" in h for h in r["hints"])

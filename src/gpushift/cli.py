@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -335,6 +336,45 @@ def check_runnable(cmd: list[str], cwd: str) -> None:
         return
 
 
+def submit_hints(con, j: dict) -> list[str]:
+    """What looks wrong in a job just submitted, judged by earlier successful
+    runs of the same command: a --ram or --eta far from what they measured,
+    or a 1-GPU job that will hold a whole GPU for want of --vram."""
+    rows = con.execute(
+        "SELECT peak_ram_mb, total_runtime FROM jobs WHERE state='done' AND command=? AND project IS ? "
+        "ORDER BY ended_at DESC LIMIT 5",
+        (j["command"], j["project"]),
+    ).fetchall()
+    hints = []
+    peaks = [r["peak_ram_mb"] for r in rows if r["peak_ram_mb"]]
+    if j["ram_mb"] and peaks:
+        peak, gb = max(peaks), lambda mb: f"{mb / 1024:.1f} GB"
+        if j["ram_mb"] > max(2 * peak, peak + 1024):
+            hints.append(
+                f"--ram {gb(j['ram_mb'])} is {j['ram_mb'] / peak:.0f}x the {gb(peak)} earlier runs of this command "
+                "peaked at, and it keeps other jobs waiting for RAM. Leave --ram out: gpushift books that peak "
+                "plus a margin."
+            )
+        elif j["ram_mb"] < peak:
+            hints.append(
+                f"--ram {gb(j['ram_mb'])} is less than the {gb(peak)} earlier runs of this command peaked at. "
+                "Leave --ram out: gpushift books that peak plus a margin."
+            )
+    runs = [r["total_runtime"] for r in rows if r["total_runtime"] and r["total_runtime"] > 0]
+    if j["eta_seconds"] and runs:
+        took = statistics.median(runs)
+        if j["eta_seconds"] > 3 * took or j["eta_seconds"] < took / 3:
+            hints.append(
+                f"--eta {fmt_dur(j['eta_seconds'])}, but earlier runs of this command took about {fmt_dur(took)}."
+            )
+    if j["preset"] == "one" and j["n_gpus"] == 1 and control.vram_need(con, j) is None:
+        hints.append(
+            "it holds a whole GPU until it ends. If you know its GPU memory need (e.g. a measured peak plus a "
+            "fifth), pass --vram so it can share a GPU and start sooner."
+        )
+    return hints
+
+
 def ensure_daemon(quiet: bool = False) -> bool:
     if daemon.is_running():
         return True
@@ -454,6 +494,7 @@ def cmd_submit(a) -> int:
     position = next((i + 1 for i, q in enumerate(queue) if q["id"] == jid), None)
     est = starts.get(jid)
     mode = db.get_mode(con)
+    hints = submit_hints(con, db.get_job(con, jid))
     if a.json:
         _print_json(
             {
@@ -465,6 +506,7 @@ def cmd_submit(a) -> int:
                 "mode": mode,
                 "node": node,
                 "log": str(paths.log_file(jid)),
+                "hints": hints,
             }
         )
         return 0
@@ -489,6 +531,10 @@ def cmd_submit(a) -> int:
         print("it may also run on another machine (--node any), whichever is free first")
     if mode != "normal":
         print("note: the queue is paused (free mode); it will start after `gpushift resume`")
+    for h in hints:
+        print(f"check: {h}")
+    if hints:
+        print(f"to fix it, cancel it (gpushift cancel {jid}) and submit it again")
     print(f"logs: gpushift logs {jid} -f")
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         print("to be woken when it ends, run `gpushift wait` as a background command (one is enough for all your jobs)")

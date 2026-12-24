@@ -10,6 +10,23 @@ Every GPU job goes through one queue: you **submit** it, and a scheduler starts 
 when its GPUs are free. Launching GPU work directly collides with other sessions'
 jobs (OOM, slowdowns, corrupt results), so don't do it.
 
+## Before every submit
+
+A job may wait hours for its turn, so a mistake costs hours. Check these five:
+
+1. **Preset:** `--light` (< ~2 GB VRAM), `--one` (one GPU), `--cpu` (no GPU). See the table below.
+2. **`--eta`:** your honest estimate of the run time, e.g. from a timed smaller run.
+3. **`--ram`:** leave it out if this exact command ran before. Otherwise, use the measured peak of a similar
+   run plus a fifth. Never a round guess: over-booked RAM is what keeps the queue waiting most.
+4. **`--vram`:** give it with `--one` when you know the GPU memory need. Without it, the job holds a whole GPU.
+5. **Smoke test:** run a tiny version first (a few steps, a small input, through `--light`
+   or `--cpu` if it uses a GPU). Most failed jobs died within a minute on a missing file, an
+   existing output folder or a wrong argument.
+
+Read what `submit` prints: lines starting with `check:` (`hints` in `--json`) mean that
+earlier runs of the same command disagree with your `--ram` or `--eta`, or that `--vram`
+would let the job share a GPU. Fix it (`gpushift cancel <id>`, then submit again).
+
 ## Rules
 
 1. **Never launch GPU work directly.** No `python train.py`, `torchrun`,
@@ -120,8 +137,8 @@ Linux/macOS.
 Keep job output in the gpushift log (`gpushift logs <id>`) rather than redirecting it
 to a file, so failures show up where you and the user will look.
 
-Output: job id, queue position and estimated start time. `--json` gives
-`{"id", "position", "est_start", "mode", "log"}`.
+Output: job id, queue position, estimated start time and any `check:` lines. `--json` gives
+`{"id", "position", "est_start", "mode", "log", "hints"}`.
 
 The job runs with the cwd and environment (venv/conda PATH, env vars) of the
 `gpushift submit` call. Inside the job, `CUDA_VISIBLE_DEVICES` is set to its GPUs (on
