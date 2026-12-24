@@ -272,7 +272,7 @@ def ram_never(req: Req, machine: Machine) -> str | None:
     if too_big(req, machine):
         return f"needs {_gb(ram_of(req))} RAM, more than the {_gb(machine.ram_max)} this machine has for jobs"
     if machine.ram is not None and ram_of(req) > machine.ram:
-        return f"needs {_gb(ram_of(req))} RAM, but only {_gb(machine.ram)} is free for jobs"
+        return f"needs {_gb(ram_of(req))} RAM, but jobs may use only {_gb(machine.ram)} in total"
     return None
 
 

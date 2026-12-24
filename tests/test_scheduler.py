@@ -350,7 +350,7 @@ def test_a_job_needing_more_ram_than_there_is_holds_nothing_back():
 def test_a_job_too_big_for_the_machine_is_told_apart_from_one_waiting_for_other_programs():
     m = Machine(gpus=[0, 1], shared_gpu=1, slots=6, ram=8000, ram_max=20000)
     waits = never_fits(ram(one(1), 12000), m)  # fits once other programs free RAM
-    assert "but only 7.8 GB is free for jobs" in waits
+    assert "but jobs may use only 7.8 GB in total" in waits
     never = never_fits(ram(one(1), 30000), m)  # more than jobs can ever book here
     assert "more than the 19.5 GB this machine has for jobs" in never and "free" not in never
     assert never_fits(ram(one(1), 6000), m) is None

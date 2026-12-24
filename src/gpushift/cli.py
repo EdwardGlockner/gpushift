@@ -542,7 +542,7 @@ def unplaced_reasons(queue: list[dict], placed: dict, machine) -> dict[int, str]
             continue
         why = scheduler.never_fits(control.req_of(j), machine)
         if why:
-            out[j["id"]] = why + (" (other programs use the rest)" if "free" in why else "")
+            out[j["id"]] = why + (" (other programs use the rest)" if "in total" in why or "is free on" in why else "")
     for j in queue:
         if j["id"] in placed or j["id"] in out:
             continue
@@ -579,7 +579,7 @@ def never_lines(never: list[int], why: dict) -> list[str]:
         need = f"{lo:.1f} GB" if lo == hi else f"{lo:.1f}–{hi:.1f} GB"
         ids = ", ".join(str(j) for j in sorted(j for j, _ in group))
         lines.append(
-            f"{len(group)} jobs can't start until RAM frees up: they need {need} each, but {tail}. (Jobs {ids}.)"
+            f"{len(group)} jobs can't start until other programs free RAM: they need {need} each, but {tail}. (Jobs {ids}.)"
         )
     return lines
 
@@ -705,6 +705,9 @@ def cmd_status(a) -> int:
     if a.json:
         _print_json(s)
         return 0
+    if a.md:
+        print("\n".join(status_md(con, s, est, est_spans, why, never)))
+        return 0
     mode = s["mode"]
     mode_txt = {
         "normal": "normal",
@@ -713,7 +716,7 @@ def cmd_status(a) -> int:
     }[mode]
     dm = "running" if s["daemon"]["running"] else "NOT RUNNING (`gpushift start`)"
     ram = s["ram"]
-    ram_txt = f"  |  RAM booked: {ram['booked_mb'] / 1024:.1f}/{ram['budget_mb'] / 1024:.1f} GB" if ram else ""
+    ram_txt = f"  |  RAM: jobs booked {ram['booked_mb'] / 1024:.1f} of {ram['budget_mb'] / 1024:.1f} GB allowed" if ram else ""
     if ram and ram["booked_mb"] > ram["budget_mb"]:
         ram_txt += " (overbooked)"
     print(
@@ -786,6 +789,89 @@ def cmd_status(a) -> int:
                 f"ended {fmt_dur(time.time() - ended) if ended else '?'} ago  {trunc(j['command'], 36)}"
             )
     return 0
+
+
+def _cell(text: str) -> str:
+    return (text or "").replace("|", "\\|").replace("\n", " ")
+
+
+def _job_name(j: dict) -> str:
+    """The tag, or the start of the command for a job without one."""
+    return _cell(trunc(j["tag"] or j["command"], 28))
+
+
+def status_md(con, s: dict, est: dict, est_spans: dict, why: dict, never: list[int]) -> list[str]:
+    """`gpushift status` as Markdown tables, for chat apps that wrap the wide
+    text layout (the /queue command shows this)."""
+    now = time.time()
+    mode = {"normal": "normal", "free": "**FREE** (queue paused, machine freed)",
+            "soft": "**FREE --soft** (queue paused, jobs frozen)"}[s["mode"]]  # fmt: skip
+    head = [f"**gpushift** · {mode}", "daemon running" if s["daemon"]["running"] else "**daemon NOT RUNNING**",
+            f"slots {s['slots']['used']}/{s['slots']['total']}"]  # fmt: skip
+    ram = s["ram"]
+    if ram:
+        r = f"RAM: jobs booked {ram['booked_mb'] / 1024:.1f} of {ram['budget_mb'] / 1024:.1f} GB allowed"
+        head.append(r + (" (**overbooked**)" if ram["booked_mb"] > ram["budget_mb"] else ""))
+    out = [" · ".join(head), "", "**Running now**", "", "| where | job | tag | ran | note |", "|---|---|---|---|---|"]
+    by_id = {j["id"]: j for j in s["running"]}
+
+    def note(j):
+        if j["stall"]:
+            return f"**looks stuck**: {_cell(j['stall'])}"
+        if j["state"] != "running":
+            return j["state"]
+        exp = j["expected_duration_s"]
+        return f"over its {fmt_dur(exp)} estimate" if exp and j["runtime_s"] > exp else ""
+
+    def row(where, j):
+        return f"| {where} | {j['id']} | {_job_name(j)} | {fmt_dur(j['runtime_s'])} | {note(j)} |"
+
+    for g in s["gpus"]:
+        mem = f" ({g['mem_used_mb'] / 1024:.1f}/{g['mem_total_mb'] / 1024:.1f} GB)" if g["mem_total_mb"] else ""
+        where = f"GPU {g['index']} {short_gpu_name(g['name'] or '')}{mem}" + (" shared" if g["shared"] else "")
+        if not g["jobs"]:
+            out.append(f"| {where} | | idle | | |")
+        for k, jid in enumerate(g["jobs"]):
+            out.append(row(where if k == 0 else "", by_id[jid]))
+    cpu_jobs = [j for j in s["running"] if not j["gpus"]]
+    for k, j in enumerate(cpu_jobs):
+        out.append(row("CPU" if k == 0 else "", j))
+    extra = [f"- outside the queue (session {r['session'][:4]}): {notify.outside_text(r)}" for r in s["outside"]]
+    out += [""] + extra if extra else []
+    out.append("")
+    if not s["queue"]:
+        out.append("**Queue** empty")
+    else:
+        raw = {q["id"]: q for q in db.queued(con)}
+        out += [f"**Queue** ({len(s['queue'])} waiting)", ""]
+        startable = [j for j in s["queue"] if j["id"] not in never]
+        if startable:
+            out += ["| # | job | tag | preset | waited | starts |", "|---|---|---|---|---|---|"]
+        for j in startable:
+            waited = now - raw[j["id"]]["submitted_at"] if j["id"] in raw else None
+            start = fmt_start(est.get(j["id"]), s["mode"], est_spans.get(j["id"]))
+            if j["waiting_for"] and est.get(j["id"]) is None:
+                start = "after job " + ", ".join(map(str, j["waiting_for"]))
+            flag = " (resume)" if j["resume"] else ""
+            out.append(
+                f"| {j['position']} | {j['id']} | {_job_name(j)}{flag} | {preset_col(j)} | {fmt_dur(waited)} | {start} |"
+            )
+        if never:
+            out += ["", "**Can't start yet**", ""] + [f"- {line}" for line in never_lines(never, why)]
+    more = elsewhere_lines(s)
+    if more:
+        out += ["", "**Other machines**", "", "```text", *more[2:], "```"]
+    if s["recent"]:
+        ended = {r["id"]: r["ended_at"] for r in db.recent(con, 5)}
+        out += ["", "**Finished recently**", "", "| job | tag | result | ran | ended |", "|---|---|---|---|---|"]
+        for j in s["recent"]:
+            res = j["state"] if j["exit_code"] in (None, 0) else f"**{j['state']}** (exit {j['exit_code']})"
+            end = ended.get(j["id"])
+            out.append(
+                f"| {j['id']} | {_job_name(j)} | {res} | {fmt_dur(j['runtime_s'])} | "
+                f"{fmt_dur(now - end) + ' ago' if end else '?'} |"
+            )
+    return out
 
 
 def elsewhere_lines(s: dict) -> list[str]:
@@ -1540,6 +1626,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("status", aliases=["st", "queue", "q"], help="show GPUs, running jobs and the queue")
     s.add_argument("--json", action="store_true", help="stable machine-readable output (schema 1)")
     s.add_argument("--short", action="store_true", help="omit recent jobs")
+    s.add_argument("--md", action="store_true", help="Markdown tables, for chat apps")
     s.set_defaults(func=cmd_status)
 
     s = sub.add_parser("show", help="show one job's details")

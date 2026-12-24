@@ -785,7 +785,7 @@ def test_session_is_told_when_ram_keeps_its_job_from_starting(q, tmp_path):
     q.wait_for(lambda: q.job(jid)["ram_note"], what="RAM warning")
     assert q.state(jid) == "queued"  # it is never cancelled
     said = json.loads(_hook_notify(q, "sess-a").stdout)["hookSpecificOutput"]["additionalContext"]
-    assert f"job {jid}" in said and "needs 2.0 GB RAM, but only 0.0 GB is free for jobs" in said
+    assert f"job {jid}" in said and "needs 2.0 GB RAM, but jobs may use only 0.0 GB in total" in said
     assert _hook_notify(q, "sess-a").stdout == ""  # told once
     toasts = (tmp_path / "toasts.txt").read_text()
     assert f"job {jid}" in toasts and "can't start" in toasts

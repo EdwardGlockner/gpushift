@@ -431,7 +431,7 @@ function timelineView(s) {
       const gb = group.map((g) => g[1]), lo = Math.min(...gb), hi = Math.max(...gb);
       const need = lo === hi ? `${lo.toFixed(1)} GB` : `${lo.toFixed(1)}–${hi.toFixed(1)} GB`;
       const ids = group.map((g) => g[0]).sort((a, b) => a - b).join(", ");
-      lines.push(`${group.length} jobs can't start until RAM frees up: they need ${need} each, but ${tail}. (Jobs ${ids}.)`);
+      lines.push(`${group.length} jobs can't start until other programs free RAM: they need ${need} each, but ${tail}. (Jobs ${ids}.)`);
     }
     if (rest.length) {
       const open = tl.items.filter((i) => i.end == null && i.state !== "queued").map((i) => i.id);

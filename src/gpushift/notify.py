@@ -148,7 +148,7 @@ def ram_wait_text(why: str, too_big: bool, waited: float) -> str:
         )
     return (
         f"it {why} (other programs use the rest) and has waited {_dur(waited)} for that. "
-        "It stays queued and starts by itself once enough RAM is free"
+        "It stays queued and starts by itself once other programs free enough RAM"
     )
 
 
