@@ -918,7 +918,7 @@ def status_md(con, s: dict, est: dict, est_spans: dict, why: dict, never: list[i
             end = ended.get(j["id"])
             out.append(
                 f"| {j['id']} | {_who(j)} | {_job_name(j)} | {res} | {fmt_dur(j['runtime_s'])} | "
-                f"{fmt_dur(now - end) + ' ago' if end else '?'} |"
+                f"{f'{fmt_dur(now - end)} ago ({fmt_clock(end)})' if end else '?'} |"
             )
     return out
 
